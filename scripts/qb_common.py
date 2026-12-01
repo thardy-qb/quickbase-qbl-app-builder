@@ -25,7 +25,9 @@ for _path in (VENDOR_DIR, SCRIPT_DIR):
         sys.path.insert(0, str(_path))
 
 from qblparser import QBLParseError, load_qbl_file, validate_qbl_document  # noqa: E402
-from qblparser.generation import check_behaviour, check_conformance, create_risks  # noqa: E402
+from qblparser.generation import (  # noqa: E402
+    check_behaviour, check_conformance, create_risks, enforce_formulas,
+)
 from qblparser.utils.parameters import build_parameter_map, resolve_parameters  # noqa: E402
 from qblparser.utils.qbl_tags import tag_of  # noqa: E402
 from qblparser.utils.qbl_yaml import dump_qbl_yaml  # noqa: E402
@@ -260,7 +262,8 @@ def document_gates(document: Mapping[str, Any]) -> Dict[str, Any]:
     re-run from the file alone, so a document edited by hand after it was built
     is still checked before it is sent.
     """
-    findings = [dict(f) for f in validate_qbl_document(document)]
+    # A formula Quickbase cannot run blocks here as it does in `build`.
+    findings = enforce_formulas(validate_qbl_document(document))
     findings += [dict(f) for f in check_conformance(document, codes=("GEN001", "GEN003"))]
     findings += [dict(f) for f in check_behaviour(document)]
     risks = create_risks(document)
