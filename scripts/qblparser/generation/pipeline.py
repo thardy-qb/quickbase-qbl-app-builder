@@ -9,6 +9,7 @@ from .code_pages import review_code_pages
 from .conformance import check_conformance
 from .behaviour import check_behaviour
 from .design import check_design
+from .formula_gate import enforce_formulas
 from .requirements import check_decisions, check_requirements
 
 
@@ -34,7 +35,7 @@ def build_app(spec, *,
     findings.extend(check_requirements(spec, document))
     findings.extend(check_decisions(spec, document))
     findings.extend(review_code_pages(document, spec))
-    findings.extend(validate_qbl_document(document))
+    findings.extend(enforce_formulas(validate_qbl_document(document)))
     findings.extend(check_conformance(document, codes=conformance_codes))
     findings.extend(check_behaviour(document))
 

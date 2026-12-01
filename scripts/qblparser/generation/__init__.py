@@ -15,6 +15,7 @@ from .code_pages import (
 )
 from .conformance import CREATABLE_TYPES, check_conformance
 from .behaviour import BHV_CODES, check_behaviour
+from .formula_gate import enforce_formulas, formula_summary
 from .review import digest, review_export
 from .patterns import api_url, counter_field, settings_lookups, unique_together
 from .tokens import FIELD_TOKEN, FieldTokenError, resolve_field_tokens
@@ -104,6 +105,8 @@ __all__ = [
     "AppSpec",
     "BHV_CODES",
     "check_behaviour",
+    "enforce_formulas",
+    "formula_summary",
     "digest",
     "review_export",
     "api_url",

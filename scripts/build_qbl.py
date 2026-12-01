@@ -35,6 +35,8 @@ a spec file that arrived from somewhere else.
     1b design         is the data model one an application should have
     1c code pages     does each code page clear the rules it must
     2  offline        schema, references, values, structure, formulas
+    2b formulas       every formula is valid syntax, calls real functions and
+                      returns the right type
     3  conformance    does each node have a shape Quickbase accepts
     3b behaviour      no step writing nothing, no state nothing sets
     4  create         will Quickbase actually build it   (`create`; it mutates)
@@ -91,6 +93,7 @@ from qblparser.generation import (  # noqa: E402
     compile_app,
     create_risks,
     extract_requirements,
+    formula_summary,
     plan_update,
     requirements_module,
     review_export,
@@ -458,6 +461,8 @@ def _payload(args, result, wrote) -> Dict[str, Any]:
         "gates": {
             "compile": {"ran": True, "passed": result["compiled"]},
             "offline_and_conformance": {"counts": tally},
+            "formulas": {"ran": result["compiled"],
+                         "summary": formula_summary(findings)},
             "create_catalog": {"ran": result["compiled"], "errors": len(risk_errors),
                                "suspects": len(risks) - len(risk_errors)},
             "create": {"ran": False},
@@ -1031,6 +1036,18 @@ def _selftest(args) -> int:
                       if f.get("Severity") != "Warning"} & {"REQ001", "DEC001"})
     checks.append(("an untraced criterion and an unconfirmed builder choice block",
                    blocked == ["DEC001", "REQ001"], ", ".join(blocked)))
+
+    # Quickbase saves a formula without reading it, so the formula gate's
+    # refusal is exercised: a function borrowed from a spreadsheet must block.
+    invented = _run_gates(
+        AppSpec(name="Formula check", tables=[TableSpec("T", fields=[
+            FieldSpec("Name"),
+            FieldSpec("Name Length", "Numeric::Formula", formula="Len([Name])")])]))
+    refused_formula = sorted({f["Code"] for f in invented["findings"]
+                              if str(f.get("Severity", "")).lower() == "error"
+                              and str(f.get("Code", "")).startswith("FML")})
+    checks.append(("a formula calling a function Quickbase lacks is refused (FML004)",
+                   refused_formula == ["FML004"], ", ".join(refused_formula)))
 
     checks.append(("a bare realm gains the default domain",
                    qb_auth.normalize_realm("MyRealm").host == "myrealm.quickbase.com", ""))

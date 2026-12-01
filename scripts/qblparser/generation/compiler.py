@@ -648,6 +648,39 @@ def _summary_field(spec: FieldSpec, parent: str, table_names: Dict[str, str],
 _QUERY_CLAUSE = re.compile(
     r"\{\s*'?(?:\[\[fid:[^\]]+\]\]|\d+)'?\s*\.\s*[A-Z]{2,4}\s*\.\s*'[^']*'\s*\}")
 
+_QUERY_TOKEN = re.compile(r"\s*(\x00|AND|OR|\(|\))")
+
+
+def _is_query(query: str) -> bool:
+    text = _QUERY_CLAUSE.sub("\x00", query)
+    tokens, at = [], 0
+    while at < len(text):
+        match = _QUERY_TOKEN.match(text, at)
+        if not match:
+            return False
+        tokens.append(match.group(1))
+        at = match.end()
+    return _well_formed(tokens)
+
+
+def _well_formed(tokens: list[str]) -> bool:
+    depth, want_operand = 0, True
+    for token in tokens:
+        if want_operand:
+            if token == "(":
+                depth += 1
+            elif token == "\x00":
+                want_operand = False
+            else:
+                return False
+        elif token in ("AND", "OR"):
+            want_operand = True
+        elif token == ")" and depth:
+            depth -= 1
+        else:
+            return False
+    return bool(tokens) and not want_operand and depth == 0
+
 
 def _summary_query(spec: FieldSpec, child: str) -> str:
     query = (spec.summarize_where or "").strip()
@@ -655,9 +688,7 @@ def _summary_query(spec: FieldSpec, child: str) -> str:
         raise QBLCompileError(
             f"summary field '{spec.label}' has an empty summarize_where; omit it "
             f"to summarise every child record")
-    rest = _QUERY_CLAUSE.sub("", query)
-    rest = re.sub(r"\bAND\b|\bOR\b|[()\s]", "", rest)
-    if not _QUERY_CLAUSE.search(query) or rest:
+    if not _is_query(query):
         raise QBLCompileError(
             f"summary field '{spec.label}' has summarize_where {query!r}, which is "
             f"not a Quickbase query: write clauses like "

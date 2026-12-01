@@ -72,6 +72,31 @@ with `[[fid:...]]` tokens: `"{[[fid:Status]].EX.'Open'}OR{[[fid:Status]].EX.'In 
 A summary can be filtered; don't hand the user a manual fix or add hidden
 flag fields for it.
 
+**Write formulas only from `references/formula-functions.md`.** Read it before
+writing the first formula. Quickbase saves a formula without reading it, so a
+wrong function or type deploys cleanly and breaks the first time a record shows
+the field. The build reads every formula body and refuses one that would fail:
+an unknown function (`FML004`, with the Quickbase one to use), wrong argument
+types (`FML005`), broken syntax (`FML003`), or a result of the wrong type for
+the field, column or rule (`FML006`). The mistakes it catches most:
+
+- Spreadsheet and SQL functions that Quickbase does not have: `Len`, `IFS`,
+  `Switch`, `DateDiff`, `AddMonths` (use `AdjustMonth`), `Coalesce`,
+  `Substring`, `Concatenate`, `EOMonth`.
+  If a function is not in the reference, it does not exist.
+- **Date against Date/Time.** `[Date Created]`, `[Date Modified]` and `Now()`
+  are Date/Time; `Today()` is a Date. `Year(ToDate([Date Created]))`, never
+  `Year([Date Created])`. Move a date with `+ Days(n)`, not `+ n`.
+- `+` on text (join with `&`), single-quoted text, `&&`/`||`/`==`, `/* */`.
+- A formula returning the wrong type for its kind: a `Text::Formula` that
+  returns a number needs `ToText(...)`, and a `Checkbox::Formula` or form-rule
+  condition returns the condition itself.
+
+Never weaken a formula to get past the gate. Fix it with the replacement the
+finding names. A warning `FML007` means the formula is valid but probably wrong,
+such as `Round(x, 2)` (nearest 2, not 2 decimals) or `Count(GetRecords(...))`
+(always 1). Fix it or tell the user why it is right.
+
 Roles add to Quickbase's defaults; they never replace them. Every app keeps
 Viewer (read only), Participant (read, add, and edit the records they own) and
 Administrator (full access to every table, edits the app, manages users). The
@@ -219,6 +244,6 @@ token. Without one, an edit must be applied by the user in Quickbase.
 ## Files
 
 - `scripts/build_qbl.py`: every command above, plus `selftest`.
-- `references/`: spec reference, gate ladder, code pages, requirements and
-  decisions, behaviour checks, requirements review.
+- `references/`: spec reference, formula functions, gate ladder, code pages,
+  requirements and decisions, behaviour checks, requirements review.
 - `examples/`: a complete app spec output and a code page example.
