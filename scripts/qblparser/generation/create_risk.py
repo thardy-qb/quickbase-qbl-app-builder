@@ -872,6 +872,14 @@ class Diagnosis:
     symptom: str
 
 
+_FINALIZE_PATTERN = r"finaliz\w* the solution create|may be in an inconsistent state"
+
+_SUPERSEDED_BY_FINALIZE = (
+    r"\bHTTP 500\b|\b500 Internal Server Error\b|status(?: code)?:? 500\b",
+    r"Internal server error",
+)
+
+
 PLATFORM_MESSAGES: Tuple[Diagnosis, ...] = (
     Diagnosis(
         pattern=r"failure in creating one of the resources",
@@ -898,6 +906,21 @@ PLATFORM_MESSAGES: Tuple[Diagnosis, ...] = (
                    "narrow the document down by halves - there is no location "
                    "in the response to work from."),
         symptom=UNPARSED,
+    ),
+    Diagnosis(
+        pattern=_FINALIZE_PATTERN,
+        means=("Quickbase failed after it had started creating the app, while "
+               "finishing the create. The document had already passed "
+               "validation, and the same document has created cleanly on a "
+               "later attempt, so the message does not point at anything in "
+               "the document."),
+        next_step=("Check the realm for an app this attempt partly created, "
+                   "and ask its owner before deleting it. Then retry the same "
+                   "document unchanged; a distinct app name keeps the retry "
+                   "apart from the partial one. Only if it fails the same way "
+                   "again, treat it as a document problem and narrow it down "
+                   "as for any other create failure."),
+        symptom=RESOURCE_FAILURE,
     ),
     Diagnosis(
         pattern=r"\bHTTP 500\b|\b500 Internal Server Error\b|status(?: code)?:? 500\b",
@@ -1095,6 +1118,8 @@ def classify_platform_error(text: str) -> List[Diagnosis]:
     for diagnosis in PLATFORM_MESSAGES:
         if re.search(diagnosis.pattern, text, re.IGNORECASE):
             found.append(diagnosis)
+    if any(d.pattern == _FINALIZE_PATTERN for d in found):
+        found = [d for d in found if d.pattern not in _SUPERSEDED_BY_FINALIZE]
     return found
 
 
