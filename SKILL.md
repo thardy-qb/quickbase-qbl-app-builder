@@ -72,6 +72,13 @@ with `[[fid:...]]` tokens: `"{[[fid:Status]].EX.'Open'}OR{[[fid:Status]].EX.'In 
 A summary can be filtered; don't hand the user a manual fix or add hidden
 flag fields for it.
 
+In a formula body, a `[[fid:...]]` token outside quotes becomes `[_fid_N]` and
+reads that field's value (`[Label]` is still fine for the formula's own table);
+inside a quoted query or URL string it becomes the bare id. The field-id
+argument of `SumValues` or `GetFieldValues` (and `Max`, `Min`, `Average` over
+`GetRecords`) also stays a bare id, and may name another table's field. Any
+other token for another table's field outside quotes is an error.
+
 **Write formulas only from `references/formula-functions.md`.** Read it before
 writing the first formula. Quickbase saves a formula without reading it, so a
 wrong function or type deploys cleanly and breaks the first time a record shows
