@@ -28,8 +28,8 @@ import qb_solutions  # noqa: E402
 import qb_update  # noqa: E402
 import cleanup_ledger  # noqa: E402
 import build_qbl  # noqa: E402
-from test_builder import (FakeKeystore, FakeResponse, HOST, _outcome, _spec,  # noqa: E402
-                          patched_keystore)
+from test_builder import (FakeKeystore, FakeResponse, HOST, _check_outcome, _outcome,  # noqa: E402
+                          _spec, patched_keystore)
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 OPEN = "urllib.request.OpenerDirector.open"
@@ -55,7 +55,7 @@ class CommandCase(unittest.TestCase):
         self._t.cleanup()
 
     def args(self, **kw):
-        base = dict(document=str(self.document), intent="new", name_suffix=None,
+        base = dict(document=str(self.document), no_platform_check=False,
                     write_submission=None, platform_response=None, submission=None,
                     ledger=str(self.ledger), realm=None, timeout=5, format="json")
         base.update(kw)
@@ -63,6 +63,8 @@ class CommandCase(unittest.TestCase):
 
     def create(self, args, side_effect):
         with mock.patch.object(qb_auth, "stored_realm_host", return_value=HOST), \
+                mock.patch.object(qb_solutions, "syntax_check",
+                                  return_value=_check_outcome()), \
                 mock.patch.object(qb_solutions, "create", side_effect=side_effect) as create, \
                 mock.patch("sys.stdout"):
             code = build_qbl._create(args)
@@ -80,13 +82,13 @@ class PendingBeforeSendTests(CommandCase):
             seen.append(self.entries())
             return _outcome("CREATED")
 
-        self.create(self.args(intent="edit"), fake)
+        self.create(self.args(), fake)
         during = seen[0]
         self.assertEqual(len(during), 1)
         pending = during[0]
         self.assertEqual(pending["outcome"], "PENDING")
-        self.assertIn("validation copy", pending["app_name"])
-        self.assertEqual(pending["purpose"], "validation-copy")
+        self.assertEqual(pending["app_name"], "Tracker")
+        self.assertEqual(pending["purpose"], "deliverable")
         self.assertEqual(pending["realm_host"], HOST)
         self.assertTrue(pending["source_sha256"] and pending["sent_sha256"] and pending["time"])
         after = self.entries()
@@ -125,30 +127,141 @@ class PendingBeforeSendTests(CommandCase):
                 build_qbl._create(self.args())
         create.assert_not_called()
 
-    def test_probe_writes_pending_first_and_refuses_on_a_corrupt_ledger(self):
-        spec_file = self.dir / "spec.py"
-        spec_file.write_text("from qblparser.generation import AppSpec, TableSpec, FieldSpec\n"
-                             "SPEC = AppSpec(name='P', tables=[TableSpec('T', "
-                             "fields=[FieldSpec('N')])])\n")
-        seen = []
-
-        def fake(text, realm_host, timeout):
-            seen.append([e["outcome"] for e in self.entries()])
-            return _outcome("CREATED", "sol-p")
-
-        args = _ns(spec=str(spec_file), ledger=str(self.ledger), realm=None, timeout=5,
-                   max_creates=12, format="json")
-        with mock.patch.object(qb_auth, "stored_realm_host", return_value=HOST), \
-                mock.patch.object(qb_solutions, "create", side_effect=fake), \
-                mock.patch("sys.stdout"):
-            build_qbl._probe(args)
-        self.assertEqual(seen[0], ["PENDING"])
-        self.ledger.write_text("[]")
-        with mock.patch.object(qb_auth, "stored_realm_host", return_value=HOST), \
-                mock.patch.object(qb_solutions, "create") as create:
-            with self.assertRaises(build_qbl.SkillInputError):
-                build_qbl._probe(args)
+class SecondCreateTests(CommandCase):
+    def test_a_second_create_of_the_same_document_is_refused_and_names_the_first(self):
+        self.create(self.args(), lambda *a, **k: _outcome("CREATED", "sol-first"))
+        code, create = self.create(self.args(), lambda *a, **k: _outcome("CREATED", "sol-2"))
+        self.assertEqual(code, build_qbl.EXIT_FINDINGS)
         create.assert_not_called()
+        self.assertEqual(len(self.entries()), 1)
+        out = io.StringIO()
+        with mock.patch.object(qb_auth, "stored_realm_host", return_value=HOST), \
+                mock.patch.object(qb_solutions, "create") as sent, \
+                mock.patch("sys.stdout", out):
+            build_qbl._create(self.args(format="text"))
+        sent.assert_not_called()
+        self.assertIn("sol-first", out.getvalue())
+        self.assertIn("--again", out.getvalue())
+
+    def test_again_deploys_and_the_earlier_copy_is_listed_as_superseded(self):
+        self.create(self.args(), lambda *a, **k: _outcome("CREATED", "sol-first"))
+        code, create = self.create(self.args(again=True),
+                                   lambda *a, **k: _outcome("CREATED", "sol-second"))
+        self.assertEqual(code, 0)
+        create.assert_called_once()
+        ledger = cleanup_ledger.load(self.ledger)
+        listed = cleanup_ledger.to_delete(ledger)
+        self.assertEqual([e["solution_id"] for e in listed], ["sol-first"])
+        text = "\n".join(cleanup_ledger.cleanup_lines(ledger))
+        self.assertIn("SUPERSEDED", text)
+        self.assertIn("#2", text)
+
+    def test_a_deleted_earlier_copy_or_another_realm_does_not_block(self):
+        self.create(self.args(), lambda *a, **k: _outcome("CREATED", "sol-first"))
+        cleanup_ledger.mark_deleted(self.ledger, "sol-first")
+        code, _ = self.create(self.args(), lambda *a, **k: _outcome("CREATED", "sol-2"))
+        self.assertEqual(code, 0)
+        other = self.dir / "other.json"
+        self.create(self.args(ledger=str(other)), lambda *a, **k: _outcome("CREATED", "sol-x"))
+        entries = cleanup_ledger.load(other)["entries"]
+        self.assertEqual(len(entries), 1)
+
+    def test_a_timed_out_first_create_does_not_block_a_retry(self):
+        self.create(self.args(), lambda *a, **k: _outcome("TIMEOUT"))
+        code, _ = self.create(self.args(), lambda *a, **k: _outcome("CREATED", "sol-2"))
+        self.assertEqual(code, 0)
+
+
+class RelayedCreateRealmTests(CommandCase):
+    def _record(self):
+        qb_update.write_build_record(self.document, deployed=None, syntax_check={
+            "state": "checked", "errors": 0, "warnings": 0, "realm_host": HOST,
+            "digest": build_qbl.submission_digest(self.document.read_text())})
+
+    def _no_token(self):
+        return mock.patch.object(qb_auth, "stored_realm_host",
+                                 side_effect=qb_auth.AuthError("none"))
+
+    def _write(self, **kw):
+        submission = self.dir / "sub.yaml"
+        with self._no_token(), mock.patch("sys.stdout"):
+            build_qbl._create(self.args(write_submission=str(submission), realm=HOST, **kw))
+        return submission
+
+    def _ingest(self, submission, stored, **kw):
+        response = self.dir / "resp.json"
+        response.write_text(json.dumps({
+            "http_status": 200, "sha256": qb_common.sha256_text(submission.read_text()),
+            "body": {"solutionId": "sol-r", "apps": ["bapp5"]}}))
+        with mock.patch.object(qb_auth, "stored_realm_host", return_value=stored), \
+                mock.patch("sys.stdout"):
+            return build_qbl._create(self.args(platform_response=str(response),
+                                               submission=str(submission), **kw))
+
+    def test_a_sidecar_realm_that_differs_from_the_checked_realm_is_refused_without_realm(self):
+        self._record()
+        submission = self._write()
+        sidecar = Path(str(submission) + ".json")
+        meta = json.loads(sidecar.read_text())
+        meta["realm_host"] = "myrealm.quickbase.com"
+        sidecar.write_text(json.dumps(meta))
+        with self.assertRaises(build_qbl.SkillInputError):
+            self._ingest(submission, stored=HOST)   # no --realm
+        self.assertEqual([e["outcome"] for e in self.entries()], ["PENDING"])
+
+    def test_without_a_recorded_check_the_sidecar_realm_must_still_match_the_run(self):
+        submission = self._write(no_platform_check=True)
+        with self.assertRaises(build_qbl.SkillInputError):
+            self._ingest(submission, stored="myrealm.quickbase.com", no_platform_check=True)
+        self.assertEqual(self._ingest(submission, stored=HOST, no_platform_check=True), 0)
+
+    def test_replaying_an_ingested_response_is_refused_and_leaves_the_ledger(self):
+        self._record()
+        submission = self._write()
+        self.assertEqual(self._ingest(submission, stored=HOST, realm=HOST), 0)
+        before = cleanup_ledger.load(self.ledger)
+        with self.assertRaises(build_qbl.SkillInputError):
+            self._ingest(submission, stored=HOST, realm=HOST)
+        self.assertEqual(cleanup_ledger.load(self.ledger), before)
+        self.assertEqual(cleanup_ledger.to_delete(before), [])
+
+    def test_a_solution_id_already_in_the_ledger_is_never_begun_again(self):
+        self._record()
+        submission = self._write()
+        sidecar = Path(str(submission) + ".json")
+        meta = json.loads(sidecar.read_text())
+        meta["entry"] = 999   # no such entry: the old code would begin a new one
+        sidecar.write_text(json.dumps(meta))
+        cleanup_ledger.record(self.ledger, purpose="deliverable", app_name="X",
+                              source_sha256="z", sent_sha256="z", realm_host=HOST,
+                              outcome=_outcome("CREATED", "sol-r"))
+        before = cleanup_ledger.load(self.ledger)
+        with self.assertRaises(build_qbl.SkillInputError):
+            self._ingest(submission, stored=HOST, realm=HOST)
+        self.assertEqual(cleanup_ledger.load(self.ledger), before)
+
+    def test_the_write_submission_payload_says_unchecked(self):
+        self._record()
+        out = io.StringIO()
+        with self._no_token(), mock.patch("sys.stdout", out):
+            build_qbl._create(self.args(write_submission=str(self.dir / "s.yaml"), realm=HOST))
+        self.assertFalse(json.loads(out.getvalue())["unchecked"])
+        out = io.StringIO()
+        with self._no_token(), mock.patch("sys.stdout", out):
+            build_qbl._create(self.args(write_submission=str(self.dir / "t.yaml"), realm=HOST,
+                                        no_platform_check=True, again=True))
+        self.assertTrue(json.loads(out.getvalue())["unchecked"])
+
+    def test_a_digest_refusal_exits_two(self):
+        self._record()
+        submission = self._write()
+        response = self.dir / "resp.json"
+        response.write_text(json.dumps({"http_status": 200, "sha256": "0" * 64,
+                                        "body": {"solutionId": "sol-r"}}))
+        with self._no_token(), mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            code = build_qbl._create(self.args(platform_response=str(response),
+                                               submission=str(submission), realm=HOST))
+        self.assertEqual(code, build_qbl.EXIT_INPUT)
 
 
 class LockTests(unittest.TestCase):
@@ -162,7 +275,7 @@ class LockTests(unittest.TestCase):
     def test_concurrent_writers_keep_every_entry_and_ids_unique(self):
         def work(tag):
             for i in range(15):
-                cleanup_ledger.begin(self.path, purpose="probe", app_name=f"{tag}{i}",
+                cleanup_ledger.begin(self.path, purpose="deliverable", app_name=f"{tag}{i}",
                                      source_sha256="a", sent_sha256="b", realm_host=HOST)
 
         threads = [threading.Thread(target=work, args=(t,)) for t in "abcd"]
@@ -177,7 +290,7 @@ class LockTests(unittest.TestCase):
         lock.write_text("held")
         with mock.patch.object(cleanup_ledger, "LOCK_WAIT_SECONDS", 0.2):
             with self.assertRaises(build_qbl.SkillInputError):
-                cleanup_ledger.begin(self.path, purpose="probe", app_name="x",
+                cleanup_ledger.begin(self.path, purpose="deliverable", app_name="x",
                                      source_sha256="a", sent_sha256="b", realm_host=HOST)
         self.assertTrue(lock.exists())
 
@@ -186,7 +299,7 @@ class LockTests(unittest.TestCase):
         lock.write_text("dead")
         old = time.time() - cleanup_ledger.LOCK_STALE_SECONDS - 10
         os.utime(lock, (old, old))
-        cleanup_ledger.begin(self.path, purpose="probe", app_name="x",
+        cleanup_ledger.begin(self.path, purpose="deliverable", app_name="x",
                              source_sha256="a", sent_sha256="b", realm_host=HOST)
         self.assertFalse(lock.exists())
         self.assertEqual(len(cleanup_ledger.load(self.path)["entries"]), 1)
@@ -211,7 +324,7 @@ class ToDeleteTests(unittest.TestCase):
 
     def test_a_solution_a_put_updated_is_never_listed_for_deletion(self):
         # An app edited by an approved PUT stays off the deletion list, even
-        # when a newer `--intent new` create is recorded after its create.
+        # when a newer create is recorded after its create.
         ledger = {"entries": [
             {"id": 1, "time": "2026-01-01", "call": "POST create", "purpose": "attempt",
              "app_name": "A", "outcome": "CREATED", "solution_id": "sol-a",
@@ -260,7 +373,7 @@ class OneLedgerTests(CommandCase):
         with mock.patch("sys.stdout") as out:
             build_qbl._cleanup(args)
         self.assertIn("qbl-cleanup.json", "".join(c.args[0] for c in out.write.call_args_list))
-        for command in ("create", "probe", "update", "cleanup", "fetch-deployed"):
+        for command in ("create", "update", "cleanup", "fetch-deployed"):
             with mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
                     self.assertRaises(SystemExit):
                 build_qbl.main([command, "--help"])
@@ -268,17 +381,15 @@ class OneLedgerTests(CommandCase):
 
 
 class DeliverableTests(CommandCase):
-    def test_new_intent_the_latest_clean_create_is_the_deliverable(self):
+    def test_a_create_is_ledgered_once_as_the_deliverable(self):
         self.create(self.args(), lambda *a, **k: _outcome("CREATED", "sol-1"))
-        self.create(self.args(), lambda *a, **k: _outcome("CREATED", "sol-2"))
-        by_solution = {e["solution_id"]: e["purpose"] for e in self.entries()}
-        self.assertEqual(by_solution, {"sol-1": "attempt", "sol-2": "deliverable"})
-        listed = cleanup_ledger.to_delete(cleanup_ledger.load(self.ledger))
-        self.assertEqual([e["solution_id"] for e in listed], ["sol-1"])
+        self.assertEqual([(e["purpose"], e["solution_id"]) for e in self.entries()],
+                         [("deliverable", "sol-1")])
+        self.assertEqual(cleanup_ledger.to_delete(cleanup_ledger.load(self.ledger)), [])
 
-    def test_edit_intent_nothing_is_a_deliverable_from_a_create(self):
-        self.create(self.args(intent="edit"), lambda *a, **k: _outcome("CREATED", "sol-1"))
-        self.assertEqual([e["purpose"] for e in self.entries()], ["validation-copy"])
+    def test_a_create_that_timed_out_is_still_listed_for_cleanup(self):
+        self.create(self.args(), lambda *a, **k: _outcome("TIMEOUT"))
+        self.assertEqual([e["purpose"] for e in self.entries()], ["deliverable"])
         self.assertEqual(len(cleanup_ledger.to_delete(cleanup_ledger.load(self.ledger))), 1)
 
     def test_a_put_is_the_deliverable_only_when_it_succeeded(self):
@@ -290,11 +401,13 @@ class DeliverableTests(CommandCase):
             self.assertEqual(entry["purpose"], purpose)
 
     def _write_submission(self):
+        qb_update.write_build_record(self.document, deployed=None, syntax_check={
+            "state": "checked", "errors": 0, "warnings": 0, "realm_host": HOST,
+            "digest": build_qbl.submission_digest(self.document.read_text())})
         submission = self.dir / "sub.yaml"
         with mock.patch.object(qb_auth, "stored_realm_host",
                                side_effect=qb_auth.AuthError("none")), mock.patch("sys.stdout"):
-            build_qbl._create(self.args(write_submission=str(submission), realm=HOST,
-                                        intent="edit"))
+            build_qbl._create(self.args(write_submission=str(submission), realm=HOST))
         return submission
 
     def _respond(self, submission, **kw):
@@ -313,9 +426,9 @@ class DeliverableTests(CommandCase):
         meta = json.loads(sidecar.read_text())
         meta["purpose"] = "deliverable"
         sidecar.write_text(json.dumps(meta))
-        self.assertEqual(self._respond(submission, intent="edit"), 0)
+        self.assertEqual(self._respond(submission), 0)
         entries = self.entries()
-        self.assertEqual([e["purpose"] for e in entries], ["validation-copy"])
+        self.assertEqual([e["purpose"] for e in entries], ["deliverable"])
         self.assertEqual(len(entries), 1)   # the PENDING entry was finished, not duplicated
 
     def test_a_sidecar_realm_is_validated_again(self):
@@ -325,7 +438,7 @@ class DeliverableTests(CommandCase):
         meta["realm_host"] = "evil.example/../x"
         sidecar.write_text(json.dumps(meta))
         with self.assertRaises(build_qbl.SkillInputError):
-            self._respond(submission, intent="edit")
+            self._respond(submission)
         self.assertEqual([e["outcome"] for e in self.entries()], ["PENDING"])
 
 
@@ -348,75 +461,14 @@ class UpdateFixture(unittest.TestCase):
     def tearDown(self):
         self._t.cleanup()
 
-    def create_entry(self, *, sent=None, host=HOST, when="2999-01-01T00:00:00+00:00",
-                     relay=False, verified=False, sha=None):
-        name = "Tracker (validation copy)"
-        doc = qb_common.load_document(str(self.document))
-        outcome = _outcome("CREATED")
-        outcome.digest_verified = verified
-        with mock.patch.object(cleanup_ledger, "utc_now", return_value=when):
-            return cleanup_ledger.record(
-                self.ledger, purpose="validation-copy", app_name=name,
-                source_sha256=sha or self.sha,
-                sent_sha256=sent or qb_common.sha256_text(qb_common.renamed_text(doc, name)),
-                realm_host=host, outcome=outcome, intent="edit", relay=relay)
-
     def guards(self, host=HOST):
         return qb_update.check_guards(solution_id="sol-1", confirm="sol-1",
                                       document=self.document, ledger_path=self.ledger,
                                       realm_host=host)
 
-class UnlockTests(UpdateFixture):
-    def test_a_matching_create_unlocks(self):
-        self.create_entry()
-        self.assertEqual(self.guards().ledger_entry["id"], 1)
-
-    def test_a_sent_text_that_is_not_the_source_with_a_new_name_does_not_unlock(self):
-        self.create_entry(sent="0" * 64)
-        with self.assertRaises(qb_update.UpdateRefused):
-            self.guards()
-
-    def test_a_create_in_another_realm_does_not_unlock(self):
-        self.create_entry(host="myrealm.quickbase.com")
-        with self.assertRaises(qb_update.UpdateRefused):
-            self.guards()
-        self.create_entry()
-        with self.assertRaises(qb_update.UpdateRefused):
-            self.guards(host="example.ui.quickbase.com")
-
-    def test_a_create_older_than_the_deployed_export_does_not_unlock(self):
-        self.create_entry(when="2000-01-01T00:00:00+00:00")
-        with self.assertRaises(qb_update.UpdateRefused):
-            self.guards()
-
-    def test_a_relayed_create_unlocks_only_with_a_matching_digest(self):
-        self.create_entry(relay=True, verified=False)
-        with self.assertRaises(qb_update.UpdateRefused):
-            self.guards()
-        self.create_entry(relay=True, verified=True)
-        self.assertEqual(self.guards().ledger_entry["id"], 2)
-
-    def test_a_bare_solution_id_relay_is_ledgered_but_does_not_unlock(self):
-        text = "x: 1\n"
-        bare = qb_solutions.ingest_platform_response(
-            {"solutionId": "sol-b", "apps": ["bapp9"]}, text)
-        self.assertEqual(bare.outcome, "CREATED")
-        self.assertFalse(bare.digest_verified)
-        checked = qb_solutions.ingest_platform_response(
-            {"solutionId": "sol-b", "sha256": qb_common.sha256_text(text)}, text)
-        self.assertTrue(checked.digest_verified)
-        entry = cleanup_ledger.record(
-            self.ledger, purpose="validation-copy", app_name="x", source_sha256=self.sha,
-            sent_sha256="z", realm_host=HOST, outcome=bare, intent="edit", relay=True)
-        ledger = cleanup_ledger.load(self.ledger)
-        self.assertIn(entry["id"], [e["id"] for e in cleanup_ledger.to_delete(ledger)])
-        self.assertIsNone(cleanup_ledger.clean_create_for(ledger, self.sha))
-
-
 class UpdateCommandTests(UpdateFixture):
     def setUp(self):
         super().setUp()
-        self.create_entry()
         self.fresh = self.deployed.read_text()
         self.record_dry_run()
 
@@ -426,7 +478,7 @@ class UpdateCommandTests(UpdateFixture):
         values.update(kw)
         return cleanup_ledger.record_dry_run(self.ledger, **values)
 
-    def run_update(self, *, dry_run=False, fresh=None, confirm="sol-1", export=None):
+    def run_update(self, *, dry_run=False, fresh=None, confirm="sol-1", export=None, check=None):
         fresh = self.fresh if fresh is None else fresh
         args = _ns(solution_id="sol-1", document=str(self.document), confirm=confirm,
                    dry_run=dry_run, ledger=str(self.ledger), realm=None, timeout=5,
@@ -434,7 +486,10 @@ class UpdateCommandTests(UpdateFixture):
         export = export or mock.Mock(return_value=(200, fresh, False))
         update = mock.Mock(return_value=qb_solutions.Outcome("UPDATED", http=200))
         out = io.StringIO()
+        check = check or mock.Mock(return_value=_check_outcome())
+        self.check = check
         with mock.patch.object(qb_auth, "stored_realm_host", return_value=HOST), \
+                mock.patch.object(qb_solutions, "syntax_check", check), \
                 mock.patch.object(qb_solutions, "export", export), \
                 mock.patch.object(qb_solutions, "update", update), \
                 mock.patch.object(qb_solutions, "create") as create, \
@@ -468,6 +523,8 @@ class UpdateCommandTests(UpdateFixture):
                        dry_run=True, ledger=str(self.ledger), realm=None, timeout=5,
                        format="text")
             with mock.patch.object(qb_auth, "stored_realm_host", return_value=HOST), \
+                    mock.patch.object(qb_solutions, "syntax_check",
+                                      return_value=_check_outcome()), \
                     mock.patch.object(qb_solutions, "export",
                                       mock.Mock(return_value=(200, self.fresh + "#x\n", False))):
                 build_qbl._update(args)
@@ -477,6 +534,26 @@ class UpdateCommandTests(UpdateFixture):
         code, _, update, _, _ = self.run_update(export=mock.Mock(return_value=(500, "", False)))
         self.assertNotEqual(code, 0)
         update.assert_not_called()
+
+    def test_a_document_changed_after_the_guards_hashed_it_is_refused(self):
+        real = qb_update.check_guards
+
+        def guards_then_edit(**kw):
+            checked = real(**kw)
+            self.document.write_text(self.document.read_text() + "\n# edited after the guards\n")
+            return checked
+
+        with mock.patch.object(qb_update, "check_guards", side_effect=guards_then_edit):
+            code, export, update, _, _ = self.run_update()
+        self.assertEqual(code, build_qbl.EXIT_FINDINGS)
+        update.assert_not_called()
+        self.check.assert_not_called()
+
+    def test_the_text_checked_is_the_text_put(self):
+        code, _, update, _, _ = self.run_update()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.check.call_args[0][0], self.document.read_text())
+        self.assertEqual(update.call_args[0][1], self.document.read_text())
 
     def test_the_put_has_a_pending_entry_while_it_is_sent(self):
         seen = []
@@ -488,6 +565,8 @@ class UpdateCommandTests(UpdateFixture):
 
         with mock.patch.object(qb_solutions, "update", side_effect=put), \
                 mock.patch.object(qb_auth, "stored_realm_host", return_value=HOST), \
+                mock.patch.object(qb_solutions, "syntax_check",
+                                  return_value=_check_outcome()), \
                 mock.patch.object(qb_solutions, "export",
                                   return_value=(200, self.fresh, False)), \
                 mock.patch("sys.stdout"):
@@ -516,8 +595,7 @@ class UpdateCommandTests(UpdateFixture):
         self.assertIn("GUARDS", out)
         self.assertIn("DELETION PREVIEW", out)
         self.assertIn("Notes", out)
-        entries = cleanup_ledger.load(self.ledger)["entries"]
-        self.assertEqual([e["call"] for e in entries], ["POST create"])
+        self.assertEqual(cleanup_ledger.load(self.ledger)["entries"], [])
 
     def test_update_needs_a_recent_matching_dry_run_recorded_in_the_ledger(self):
         def fresh_ledger():
@@ -563,6 +641,47 @@ class UpdateCommandTests(UpdateFixture):
         code, _, update, _, _ = self.run_update(dry_run=True, confirm=None)
         self.assertNotEqual(code, 0)
         update.assert_not_called()
+
+    def test_the_document_is_syntax_checked_before_the_dry_run_and_before_the_put(self):
+        order = []
+        check = mock.Mock(side_effect=lambda *a, **k: order.append("check") or _check_outcome())
+        export = mock.Mock(side_effect=lambda *a, **k: order.append("export")
+                           or (200, self.fresh, False))
+        code, _, update, _, out = self.run_update(dry_run=True, confirm=None, check=check,
+                                                  export=export)
+        self.assertEqual((code, order[0]), (0, "check"))
+        self.assertIn("syntax check accepts", out)
+        order.clear()
+        update.reset_mock()
+        code, _, update, _, _ = self.run_update(check=check, export=export)
+        self.assertEqual((code, order[:2]), (0, ["check", "export"]))
+        update.assert_called_once()
+        self.assertEqual(check.call_args[0][0], self.document.read_text())
+
+    def test_syntax_errors_refuse_the_dry_run_and_the_put(self):
+        check = mock.Mock(return_value=_check_outcome(("Error", "BadProperty", "KeyField", 95)))
+        for dry in (True, False):
+            export = mock.Mock(return_value=(200, self.fresh, False))
+            code, export, update, _, _ = self.run_update(dry_run=dry, confirm=None if dry else "sol-1",
+                                                         check=check, export=export)
+            self.assertNotEqual(code, 0)
+            update.assert_not_called()
+            export.assert_not_called()
+        self.assertFalse([e for e in cleanup_ledger.load(self.ledger)["entries"]
+                          if e.get("call") == "PUT update"])
+
+    def test_a_check_that_could_not_run_refuses_the_update(self):
+        check = mock.Mock(return_value=_check_outcome(state=qb_solutions.CREDENTIAL_REFUSED,
+                                                      http=401))
+        code, _, update, _, _ = self.run_update(check=check)
+        self.assertNotEqual(code, 0)
+        update.assert_not_called()
+
+    def test_no_ledgered_create_is_needed_to_update(self):
+        self.assertEqual(cleanup_ledger.load(self.ledger)["entries"], [])
+        code, _, update, _, _ = self.run_update()
+        self.assertEqual(code, 0)
+        update.assert_called_once()
 
     def test_a_bad_solution_id_is_refused_before_anything(self):
         args = _ns(solution_id="../x", document=str(self.document), confirm="../x",
@@ -685,7 +804,7 @@ class RealmAndWordingTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         entry = cleanup_ledger.record(
-            Path(tmp.name) / "l.json", purpose="probe", app_name="A", source_sha256="a",
+            Path(tmp.name) / "l.json", purpose="deliverable", app_name="A", source_sha256="a",
             sent_sha256="b", realm_host="evil.example/x", outcome=_outcome("CREATED"))
         self.assertEqual(entry["links"], [])
 

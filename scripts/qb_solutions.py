@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """A small client for the Quickbase Solutions API, and the reading of its answers.
 
-    POST /v1/solutions        create a solution from QBL
-    PUT  /v1/solutions/{id}   replace a solution wholesale
-    GET  /v1/solutions/{id}   export a solution as QBL
+    POST /v1/solutions/syntaxcheck   check QBL without creating anything
+    POST /v1/solutions               create a solution from QBL
+    PUT  /v1/solutions/{id}          replace a solution wholesale
+    GET  /v1/solutions/{id}          export a solution as QBL
 
 Standard library only (`urllib`). Each call returns an `Outcome` rather than
 raising for anything the platform did: a create that hangs, or that never
@@ -12,7 +13,9 @@ may still finish on the server afterwards.
 
 `parse_response` is pure. `ingest_platform_response` reads the answer saved by
 a Claude extension that made the call on this Skill's behalf, and turns it into
-the same `Outcome`.
+the same `Outcome`. `syntax_check` runs Quickbase's syntax check on a document and
+returns a `CheckOutcome`; `ingest_syntax_response` does the same for a relayed
+answer, refusing one whose digest is not the document's.
 """
 
 from __future__ import annotations
@@ -26,10 +29,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import qb_auth
 from qb_common import SkillInputError, sha256_text
+
+import qblparser.syntax_check as qbl_syntax  # noqa: E402  (qb_common puts the library on sys.path)
 
 API_BASE = "https://api.quickbase.com/v1/solutions"
 
@@ -40,6 +46,12 @@ ERROR = "ERROR"
 UPDATED = "UPDATED"
 
 DEFAULT_TIMEOUT = 180
+DEFAULT_CHECK_TIMEOUT = 120
+
+# The answers of a syntax check.
+CHECKED = "CHECKED"                       # Quickbase answered about the document
+CREDENTIAL_REFUSED = "CREDENTIAL_REFUSED"  # 401 or 403: the token was not accepted
+CHECK_FAILED = "CHECK_FAILED"             # no answer about the document could be had
 
 
 class RelayError(RuntimeError):
@@ -77,6 +89,40 @@ class Outcome:
                 "app_ids": list(self.app_ids), "errors": self.error_count,
                 "warnings": self.warning_count, "findings": self.findings,
                 "detail": self.detail, "hints": self.hints}
+
+
+@dataclass
+class CheckOutcome:
+    """What Quickbase's syntax check said about one document.
+
+    `state` is `CHECKED` when Quickbase answered about the document (its errors
+    and warnings are `findings`), `CREDENTIAL_REFUSED` when the token was not
+    accepted, `CHECK_FAILED` when no answer could be had. Only `CHECKED` says
+    anything about the document.
+    """
+
+    state: str
+    findings: List[Dict[str, Any]] = field(default_factory=list)
+    http: int = 0
+    detail: str = ""
+    digest_verified: bool = False
+
+    @property
+    def error_count(self) -> int:
+        return sum(1 for f in self.findings if str(f.get("Severity", "Error")).lower() != "warning")
+
+    @property
+    def warning_count(self) -> int:
+        return sum(1 for f in self.findings if str(f.get("Severity", "")).lower() == "warning")
+
+    @property
+    def clean(self) -> bool:
+        return self.state == CHECKED and self.error_count == 0
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {"state": self.state, "http": self.http, "errors": self.error_count,
+                "warnings": self.warning_count, "findings": self.findings,
+                "detail": self.detail, "digest_verified": self.digest_verified}
 
 
 # --------------------------------------------------------------------------
@@ -304,6 +350,21 @@ def _exchange(request: urllib.request.Request, timeout: int, deadline: float,
             box["result"] = (0, f"the request could not be made: {type(exc).__name__}", False)
 
 
+def run_bounded(target, args: tuple, timeout: float, cancelled: threading.Event) -> bool:
+    """Run `target(*args)` in a daemon thread for at most `timeout` seconds in all.
+
+    Returns True if it finished in time. On overrun it sets `cancelled` and returns
+    False; the abandoned thread is left to end on its own and nothing waits for it.
+    """
+    worker = threading.Thread(target=target, args=args, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        cancelled.set()
+        return False
+    return True
+
+
 def send(method: str, url: str, *, realm_host: str, body: Optional[bytes] = None,
          accept: str = "application/json", content_type: Optional[str] = None,
          qbl_version: Optional[str] = None, timeout: int = DEFAULT_TIMEOUT
@@ -325,12 +386,8 @@ def send(method: str, url: str, *, realm_host: str, body: Optional[bytes] = None
     deadline = time.monotonic() + timeout
     cancelled = threading.Event()
     box: Dict[str, Any] = {}
-    worker = threading.Thread(target=_exchange, args=(request, timeout, deadline, cancelled,
-                                                      box), daemon=True)
-    worker.start()
-    worker.join(timeout)
-    if worker.is_alive():
-        cancelled.set()
+    if not run_bounded(_exchange, (request, timeout, deadline, cancelled, box), timeout,
+                       cancelled):
         return 0, f"no response within {timeout}s", True
     return box.get("result", (0, "the request could not be made: no result", False))
 
@@ -434,3 +491,176 @@ def ingest_platform_response(result: Any, submitted_text: str) -> Outcome:
     # but nothing ties it to this submission, so it never unlocks an update.
     outcome.digest_verified = digest_verified
     return outcome
+
+
+# --------------------------------------------------------------------------
+# Quickbase's syntax check
+# --------------------------------------------------------------------------
+
+def _skill_version() -> str:
+    try:
+        text = (Path(__file__).resolve().parent.parent / "VERSION").read_text(
+            encoding="utf-8").strip()
+    except OSError:
+        return "unknown"
+    return text if re.fullmatch(r"[0-9A-Za-z.+-]{1,32}", text) else "unknown"
+
+
+def _plt_finding(found: Any) -> Dict[str, Any]:
+    """A `qblparser.syntax_check.Finding` as this Skill's finding shape (`PLT-<code>`)."""
+    where = " ".join(part for part in (found.logical_id or "",
+                                       f"line {found.line}" if found.line else "") if part)
+    return {"Code": f"PLT-{found.code}",
+            "Severity": "Warning" if found.severity == "warning" else "Error",
+            "Problem": found.message, "Location": where,
+            "Line": found.line, "Column": found.column}
+
+
+def syntax_check(text: str, realm_host: str, timeout: int = DEFAULT_CHECK_TIMEOUT
+                 ) -> CheckOutcome:
+    """Ask Quickbase's syntax check about `text`. Changes nothing in the realm.
+
+    The token is read from the credential store for this call alone, held in a
+    local variable, sent as a header by the library, and dropped. It is never
+    logged, returned, written or put in a message. `qb_auth.AuthError` is raised
+    (and propagates) when no token can be read: nothing was sent.
+    """
+    headers = qb_auth.request_headers(realm_host)
+    token = str(headers.get("Authorization", "")).split(" ", 1)[-1]
+    del headers
+    agent = f"quickbase-qbl-app-builder/{_skill_version()}"
+    box: Dict[str, Any] = {}
+
+    def work() -> None:
+        try:
+            box["result"] = qbl_syntax.check_detailed(
+                text.encode("utf-8"), realm_host=realm_host, token=token, timeout=timeout,
+                user_agent=agent)
+        except BaseException as exc:  # noqa: BLE001 - re-raised below, in the caller's thread
+            box["error"] = exc
+
+    try:
+        # `timeout` bounds the whole call, as it does for a create, not each socket read.
+        if not run_bounded(work, (), timeout, threading.Event()):
+            return CheckOutcome(CHECK_FAILED, detail=f"no answer within {timeout}s")
+        if "error" in box:
+            raise box["error"]
+        result = box["result"]
+    except qbl_syntax.SyntaxCheckCredentialError as exc:
+        return CheckOutcome(CREDENTIAL_REFUSED, http=exc.status or 0,
+                            detail=str(exc).replace(token, "[token]"))
+    except qbl_syntax.SyntaxCheckError as exc:
+        return CheckOutcome(CHECK_FAILED, detail=str(exc).replace(token, "[token]"))
+    except Exception as exc:  # noqa: BLE001 - the message is not trusted to be free of the token
+        return CheckOutcome(CHECK_FAILED, detail=f"the check could not be made: {type(exc).__name__}")
+    finally:
+        token = ""
+    return CheckOutcome(CHECKED, http=result.status,
+                        findings=[_plt_finding(f) for f in result.findings])
+
+
+def _has_finding_keys(body: Any) -> bool:
+    """Does the body itself (not a nested `description`) carry `errors` or `warnings`?"""
+    return isinstance(body, Mapping) and ("errors" in body or "warnings" in body)
+
+
+def _relay_findings(body: Any) -> Optional[List[Any]]:
+    """Error and warning lines from a relayed body, or `None` if it holds none."""
+    if not isinstance(body, Mapping):
+        return None
+    holder: Any = body
+    if "errors" not in holder and "warnings" not in holder:
+        holder = body.get("description")
+        if isinstance(holder, str):
+            try:
+                holder = json.loads(holder)
+            except ValueError:
+                return None
+        if isinstance(holder, list) and holder:
+            holder = {"errors": holder}
+        if not isinstance(holder, Mapping) or not ("errors" in holder or "warnings" in holder):
+            return None
+    out = []
+    for key, severity in (("errors", "error"), ("warnings", "warning")):
+        value = holder.get(key)
+        items = [] if value is None else value if isinstance(value, (list, tuple)) else [value]
+        out += [qbl_syntax.parse_finding(
+            item if isinstance(item, str) else json.dumps(item, sort_keys=True, default=str),
+            severity) for item in items]
+    return out
+
+
+def ingest_syntax_response(result: Any, submitted_text: str) -> CheckOutcome:
+    """The `CheckOutcome` for a syntax-check answer saved by a Claude extension.
+
+    `result` is the JSON the extension returned: the endpoint's own JSON, or a
+    wrapper holding it under `body`/`response` beside an HTTP status. It must carry
+    the digest of what the extension sent, and that must equal the digest of
+    `submitted_text`. An answer with no digest, or another document's digest, is
+    refused (`RelayError`): nothing else ties it to this document.
+    """
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except ValueError as exc:
+            raise RelayError("the saved response is not JSON") from exc
+    if not isinstance(result, Mapping):
+        raise RelayError("the saved response is not a JSON object")
+    expected = qbl_syntax.submission_digest(submitted_text)
+    reported = next((result[key] for key in _SHA_KEYS
+                     if isinstance(result.get(key), str) and result.get(key)), "")
+    if not reported:
+        raise RelayError("the response carries no digest of the document that was checked, "
+                         "so it cannot be tied to this document; nothing was recorded")
+    if reported.lower() != expected:
+        raise RelayError("the response reports a digest that is not the digest of the text "
+                         "this Skill wrote, so it belongs to a different submission; "
+                         "nothing was recorded")
+
+    status = 0
+    for key in _STATUS_KEYS + ("original_status", "originalStatus"):
+        value = result.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            status = int(value)
+            break
+    body: Any = result
+    for key in _BODY_KEYS:
+        if isinstance(result.get(key), (Mapping, str)):
+            body = result[key]
+            break
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except ValueError:
+            body = None   # not JSON: never an empty findings object
+    if result.get("timed_out") or result.get("timedOut") or result.get("timeout") is True:
+        return CheckOutcome(CHECK_FAILED, detail="the relayed check timed out",
+                            digest_verified=True)
+    # Only a body that carries `errors` or `warnings` (at the top level, or nested
+    # under `description`) is an answer about the document. Anything else, an empty
+    # object, a message, a gateway page, no status at all, is not one.
+    found = _relay_findings(body)
+    if status in (401, 403):
+        found = None   # a refused credential, whatever the body holds
+    elif found is not None and not found and status and not 200 <= status < 300:
+        found = None   # an error status with no finding is not a clean answer
+    if found is not None:
+        return CheckOutcome(CHECKED, http=status, findings=[_plt_finding(f) for f in found],
+                            digest_verified=True)
+    description = ""
+    if isinstance(body, Mapping):
+        description = ": ".join(str(body[key]).strip() for key in ("message", "description")
+                                if body.get(key) not in (None, ""))[:300]
+    if status in (401, 403):
+        return CheckOutcome(CREDENTIAL_REFUSED, http=status, digest_verified=True,
+                            detail="the credential was refused" + (f" - {description}" if description else ""))
+    if status >= 400 or (status and not 200 <= status < 300):
+        return CheckOutcome(CHECK_FAILED, http=status, digest_verified=True,
+                            detail=f"HTTP {status}" + (f": {description}" if description else ""))
+    if not status:
+        return CheckOutcome(CHECK_FAILED, digest_verified=True,
+                            detail="the response carried no HTTP status and no findings, "
+                                   "so it is not an answer about the document")
+    return CheckOutcome(CHECK_FAILED, http=status, digest_verified=True,
+                        detail="the response held no errors or warnings, so it is not an "
+                               "answer about the document")

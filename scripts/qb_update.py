@@ -5,34 +5,30 @@ A PUT replaces a solution wholesale and deletes whatever the document omits,
 field data included. So `update` goes ahead only when all of these hold:
 
     1. `--confirm` equals the solution id, typed out;
-    2. the ledger holds a clean create (CREATED, zero errors) of this exact
-       source document: same source sha256, a sent text that is the source with
-       only the application name changed, the realm the update will use, a
-       create newer than the deployed export, and, if it was relayed, a
-       response that carried a matching document digest;
-    3. the document was built with `--deployed` against an export of this very
+    2. the document was built with `--deployed` against an export of this very
        solution, fetched with `fetch-deployed`, and neither file has changed
        since;
+    3. (in `build_qbl.py`, before the dry run and again before the PUT) Quickbase's
+       syntax check accepts the document;
     4. (in `build_qbl.py`, just before the PUT) the solution as it is deployed
-       right now still hashes to that export.
+       right now still hashes to that export, and a dry run for exactly this
+       solution, document and export was recorded in the last 60 minutes.
 
-Two small JSON records make (3) checkable. `fetch-deployed` writes
+Two small JSON records make (2) checkable. `fetch-deployed` writes
 `<export>.deployed.json` (solution id, realm, digest of the export). `build`
-writes `<document>.build.json` (digest of the document and which deployed export
-it was reconciled against).
+writes `<document>.build.json` (digest of the document, which deployed export
+it was reconciled against, and the result of Quickbase's syntax check).
 """
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import cleanup_ledger
-from qb_common import (SkillInputError, application_name, load_document, renamed_text,
-                       sha256_file, sha256_text, utc_now)
+from qb_common import SkillInputError, sha256_file, sha256_text, utc_now
 
 
 class UpdateRefused(RuntimeError):
@@ -57,13 +53,6 @@ def write_deployed_record(export: Path, *, solution_id: str, realm_host: str,
     return record
 
 
-def _parse_time(text: Any) -> Optional[datetime]:
-    try:
-        return datetime.fromisoformat(str(text))
-    except ValueError:
-        return None
-
-
 def read_json(path: Path) -> Optional[Dict[str, Any]]:
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -72,11 +61,17 @@ def read_json(path: Path) -> Optional[Dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
-def write_build_record(document: Path, *, deployed: Optional[Path]) -> Dict[str, Any]:
-    """Record the build. `deployed` is the export it was reconciled against, if any."""
+def write_build_record(document: Path, *, deployed: Optional[Path],
+                       syntax_check: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Record the build. `deployed` is the export it was reconciled against, if any.
+
+    `syntax_check` says what Quickbase's syntax check made of this document
+    (`state`, `errors`, `warnings`, `digest`, `realm_host`), or is `None`.
+    """
     record: Dict[str, Any] = {"document": str(document),
                               "document_sha256": sha256_file(document),
-                              "built_at": utc_now(), "deployed": None}
+                              "built_at": utc_now(), "deployed": None,
+                              "syntax_check": syntax_check}
     if deployed is not None:
         fetched = read_json(deployed_record_path(deployed)) or {}
         record["deployed"] = {
@@ -99,35 +94,7 @@ class Checked:
     source_sha256: str
     deployed_export: Path
     realm_host: str
-    ledger_entry: Dict[str, Any]
     reasons: List[str] = field(default_factory=list)
-
-
-def _matching_create(ledger: Dict[str, Any], *, source_sha: str, document: Path,
-                     realm_host: str, fetched_at: str) -> Optional[Dict[str, Any]]:
-    """The newest ledger create that proves this document builds, for this update."""
-    source = load_document(str(document))
-    source_text = Path(document).read_text(encoding="utf-8")
-    base_name = application_name(source)
-    floor = _parse_time(fetched_at)
-    for entry in reversed(ledger["entries"]):
-        if not (entry.get("outcome") == cleanup_ledger.CREATED
-                and entry.get("errors", 1) == 0
-                and entry.get("call", cleanup_ledger.POST_CALL) == cleanup_ledger.POST_CALL
-                and entry.get("source_sha256") == source_sha
-                and entry.get("realm_host") == realm_host):
-            continue
-        if entry.get("relay") and not entry.get("digest_verified"):
-            continue
-        name = entry.get("app_name") or base_name
-        expected = source_text if name == base_name else renamed_text(source, name)
-        if entry.get("sent_sha256") not in (sha256_text(expected),):
-            continue
-        created = _parse_time(entry.get("time"))
-        if floor is None or created is None or created < floor:
-            continue
-        return entry
-    return None
 
 
 def check_guards(*, solution_id: str, confirm: Optional[str], document: Path,
@@ -148,7 +115,7 @@ def check_guards(*, solution_id: str, confirm: Optional[str], document: Path,
         results.append("confirmation equals the solution id")
 
     source_sha = sha256_file(document)
-    ledger = cleanup_ledger.load(ledger_path)
+    cleanup_ledger.load(ledger_path)
     results.append("ledger is readable")
 
     record = read_json(build_record_path(document))
@@ -183,19 +150,7 @@ def check_guards(*, solution_id: str, confirm: Optional[str], document: Path,
             f"update would go to {realm_host}.")
     results.append("built against this solution's own export, unchanged since")
 
-    entry = _matching_create(ledger, source_sha=source_sha, document=document,
-                             realm_host=realm_host, fetched_at=deployed.get("fetched_at", ""))
-    if entry is None:
-        raise UpdateRefused(
-            "the ledger holds no clean create that proves this document for this update: "
-            "it needs a CREATED entry with zero errors, the same source sha256, the same "
-            "sent text apart from the application name, realm " + realm_host + ", made "
-            "after the deployed export was fetched (and, if relayed, with a matching "
-            "document digest). Create a validation copy with `create --intent edit` until "
-            "it is clean, then update. If the file changed, validate it again.")
-    results.append(f"clean create #{entry.get('id')} matches the source, sent text, realm "
-                   "and export")
-    return Checked(source_sha, export_path, deployed.get("realm_host", ""), entry)
+    return Checked(source_sha, export_path, deployed.get("realm_host", ""))
 
 
 def fresh_matches_built(fresh_text: str, checked: "Checked") -> bool:

@@ -120,10 +120,8 @@ def application_name(document: Mapping[str, Any]) -> str:
     """The application's name, with a `!Var` reference resolved.
 
     Every export parameterises it - `Name: !Var {Name: App_Name_1}` - and read
-    raw that is a mapping, so a copy's name came out as
-    `{'Name': 'App_Name_1'} (validation copy ...)`. The trailing `Parameters`
-    document, when there is one, wins over the definition's default, as it does
-    on deploy.
+    raw that is a mapping, not a name. The trailing `Parameters` document, when
+    there is one, wins over the definition's default, as it does on deploy.
     """
     _, node = find_application(document)
     raw = (node.get("Properties") or {}).get("Name", "")
@@ -134,37 +132,6 @@ def application_name(document: Mapping[str, Any]) -> str:
             "no parameter of that name has a value in `ParameterDefinitions` or "
             "the trailing `Parameters` document")
     return "" if resolved is None else str(resolved)
-
-
-def renamed_text(document: Mapping[str, Any], new_name: str) -> str:
-    """The document as YAML with the application's name replaced.
-
-    A literal name is replaced where it stands. A `!Var` name keeps its
-    reference and the parameter's value changes instead - in
-    `ParameterDefinitions` and in the trailing `Parameters` document, wherever
-    the name has a value - so the copy keeps the shape the platform exported.
-    """
-    import copy
-
-    # `copy.deepcopy(document)`, not of `dict(document)`: the second drops the
-    # trailing `Parameters` document.
-    working = copy.deepcopy(document)
-    _, node = find_application(working)
-    parameter = _name_parameter(node)
-    updated = False
-    if parameter is not None:
-        definitions = working.get("ParameterDefinitions")
-        definition = definitions.get(parameter) if isinstance(definitions, Mapping) else None
-        if isinstance(definition, dict) and "Value" in definition:
-            definition["Value"] = new_name
-            updated = True
-        overrides = getattr(working, "parameter_overrides", None)
-        if isinstance(overrides, dict) and parameter in overrides:
-            overrides[parameter] = new_name
-            updated = True
-    if not updated:
-        node.setdefault("Properties", {})["Name"] = new_name
-    return document_yaml(working)
 
 
 # --------------------------------------------------------------------------

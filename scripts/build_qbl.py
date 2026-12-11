@@ -1,24 +1,26 @@
 #!/usr/bin/env python3
-"""Build QBL from an `AppSpec`, and validate it against Quickbase by creating it.
+"""Build QBL from an `AppSpec`, check it with Quickbase's syntax check, and deploy it.
 
     python3 scripts/build_qbl.py template --out spec.py
     python3 scripts/build_qbl.py requirements stories.md --out requirements.py
     python3 scripts/build_qbl.py check   spec.py
     python3 scripts/build_qbl.py build   spec.py --out app.qbl.yaml
-    python3 scripts/build_qbl.py create  app.qbl.yaml --intent new
-    python3 scripts/build_qbl.py probe   spec.py
+    python3 scripts/build_qbl.py create  app.qbl.yaml
     python3 scripts/build_qbl.py fetch-deployed <solutionId> --out current.qbl.yaml
     python3 scripts/build_qbl.py update  <solutionId> app.qbl.yaml --confirm <solutionId>
     python3 scripts/build_qbl.py cleanup
     python3 scripts/build_qbl.py review  export.qbl.yaml --spec spec.py --digest app.md
     python3 scripts/build_qbl.py selftest
 
-`check` and `build` run every offline gate and send nothing. `build` writes the
-document only when no gate reports an error.
+`check` and `build` run every offline gate and then Quickbase's syntax check
+(`POST /v1/solutions/syntaxcheck`), which reads the document and creates nothing.
+`build` writes the document only when no gate reports an error. With no stored
+token the syntax check is skipped and the output says the document is unchecked
+by Quickbase; `--no-platform-check` skips it on purpose.
 
-`create` is the validation: a document builds when Quickbase builds it. Each create
-makes a real application in your realm, so every call that may have made one is
-written to a cleanup ledger, and `cleanup` lists what you still need to delete.
+`create` deploys: it re-runs the offline gates and the syntax check, and only
+when both are clean makes one real application in your realm. The call is written
+to a cleanup ledger before it is sent, so a create that hangs can be found.
 
 ## The spec is a Python file
 
@@ -39,10 +41,12 @@ a spec file that arrived from somewhere else.
                       returns the right type
     3  conformance    does each node have a shape Quickbase accepts
     3b behaviour      no step writing nothing, no state nothing sets
-    4  create         will Quickbase actually build it   (`create`; it mutates)
+    3c create catalog does the document match a shape known to fail a create
+    4  syntax check   does Quickbase accept the document   (needs a stored token)
+    5  deploy         `create` or `update`                   (it mutates)
 
-Gates 1 to 3b run in `check` and `build`. `create` re-runs the ones that need
-only the finished document before it sends anything.
+Gates 1 to 4 run in `check` and `build`. `create` and `update` re-run the ones
+that need only the finished document before they send anything.
 """
 
 from __future__ import annotations
@@ -61,11 +65,11 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import cleanup_ledger  # noqa: E402
 import qb_auth
-import qb_probe
 import qb_solutions
 import qb_update
 from qb_common import (
     EXIT_FINDINGS,
+    EXIT_INPUT,
     EXIT_OK,
     SkillInputError,
     application_name,
@@ -77,12 +81,10 @@ from qb_common import (
     load_document,
     render_gate_line,
     render_groups,
-    renamed_text,
     risk_lines,
     run_guarded,
     sha256_file,
     sha256_text,
-    utc_stamp,
 )
 
 from qblparser.generation import (  # noqa: E402
@@ -100,6 +102,7 @@ from qblparser.generation import (  # noqa: E402
     traceability,
 )
 from qblparser.generation.compiler import QBL_VERSION  # noqa: E402
+from qblparser.syntax_check import submission_digest  # noqa: E402
 
 
 TEMPLATE = '''\
@@ -361,6 +364,188 @@ def _traceability_lines(summary) -> List[str]:
     return lines
 
 
+# --------------------------------------------------------------------------
+# Gate 4: Quickbase's syntax check
+# --------------------------------------------------------------------------
+
+STORE_TOKEN_HOW = ("store one with `python3 scripts/store_token.py`, which you run "
+                   "yourself in a terminal")
+UNCHECKED = "this document is unchecked by Quickbase"
+
+
+def _gate_base(text: str) -> Dict[str, Any]:
+    return {"state": "", "reason": "", "detail": "", "findings": [], "errors": 0,
+            "warnings": 0, "realm_host": "", "relayed": False,
+            "digest": submission_digest(text)}
+
+
+def _fold_check(base: Dict[str, Any], outcome: qb_solutions.CheckOutcome, realm_host: str,
+                *, relayed: bool = False) -> Dict[str, Any]:
+    """A `CheckOutcome` as the gate's own record."""
+    gate = dict(base, realm_host=realm_host, relayed=relayed)
+    if outcome.state == qb_solutions.CHECKED:
+        gate.update(state="checked", findings=list(outcome.findings),
+                    errors=outcome.error_count, warnings=outcome.warning_count)
+    elif outcome.state == qb_solutions.CREDENTIAL_REFUSED:
+        gate.update(state="unavailable", reason="credential",
+                    detail="Quickbase refused the token"
+                    + (f" (HTTP {outcome.http})" if outcome.http else "")
+                    + ": it may have expired, may belong to another realm, or its user "
+                    "may not be allowed to use the syntax check. " + STORE_TOKEN_HOW[0].upper()
+                    + STORE_TOKEN_HOW[1:] + " again. The token is never shown.")
+    else:
+        gate.update(state="unavailable", reason="failed",
+                    detail=outcome.detail or "no answer about the document")
+    return gate
+
+
+def _run_check(text: str, realm_host: str, timeout: int, base: Optional[Dict[str, Any]] = None
+               ) -> Dict[str, Any]:
+    """Run the syntax check with the stored token. Sends nothing else, changes nothing."""
+    base = base or _gate_base(text)
+    try:
+        outcome = qb_solutions.syntax_check(text, realm_host, timeout=timeout)
+    except qb_auth.AuthError as exc:
+        return dict(base, state="unavailable", reason="no-token", realm_host=realm_host,
+                    detail=str(exc))
+    return _fold_check(base, outcome, realm_host)
+
+
+def _syntax_sidecar(target: Path) -> Path:
+    return Path(str(target) + ".json")
+
+
+def _platform_gate(args, text: str, *, command: str) -> Dict[str, Any]:
+    """Gate 4 for `check` and `build`: the syntax check of exactly `text`.
+
+    One of four states. `checked`: Quickbase answered (its findings are in
+    `findings`). `skipped`: not run, because `--no-platform-check` was given or no
+    token is stored. `unavailable`: a token is stored (or a relayed answer was
+    given) and the check still could not be had. `relay-written`: the text to be
+    checked elsewhere was written and nothing was sent.
+    """
+    base = _gate_base(text)
+    write_out = getattr(args, "write_submission", None)
+    read_in = getattr(args, "platform_response", None)
+    if write_out and read_in:
+        raise SkillInputError("--write-submission and --platform-response are two "
+                              "separate runs of the same command")
+    if args.no_platform_check:
+        if write_out or read_in:
+            raise SkillInputError("--no-platform-check cannot be combined with "
+                                  "--write-submission or --platform-response")
+        return dict(base, state="skipped", reason="flag")
+
+    if write_out:
+        realm_host = _realm_host(args, relay=True)
+        target = Path(write_out)
+        target.write_text(text, encoding="utf-8")
+        _syntax_sidecar(target).write_text(json.dumps({
+            "digest": base["digest"], "realm_host": realm_host, "command": command,
+            "spec": str(getattr(args, "spec", ""))}, indent=2) + "\n", encoding="utf-8")
+        return dict(base, state="relay-written", realm_host=realm_host,
+                    submission=str(target))
+
+    if read_in:
+        if not args.submission:
+            raise SkillInputError("pass --submission <file>: the file --write-submission wrote")
+        sent_path = Path(args.submission)
+        meta = qb_update.read_json(_syntax_sidecar(sent_path))
+        if not meta or not sent_path.is_file():
+            raise SkillInputError("the submission written by --write-submission is missing")
+        submitted = sent_path.read_text(encoding="utf-8")
+        if submission_digest(submitted) != meta.get("digest"):
+            raise SkillInputError("the submission file changed after it was written; "
+                                  "write it again")
+        if submission_digest(text) != meta.get("digest"):
+            raise SkillInputError("the document built now is not the one that was submitted "
+                                  "(the spec changed); write the submission again")
+        try:
+            meta_host = qb_auth.normalize_realm(meta.get("realm_host")).host
+        except qb_auth.AuthError:
+            raise SkillInputError("the submission's realm is not a valid realm host")
+        if getattr(args, "realm", None) and \
+                qb_auth.normalize_realm(args.realm).host != meta_host:
+            raise SkillInputError("--realm is not the realm the submission was written for")
+        try:
+            saved = json.loads(Path(args.platform_response).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SkillInputError(f"cannot read the platform response: {exc}")
+        try:
+            outcome = qb_solutions.ingest_syntax_response(saved, submitted)
+        except qb_solutions.RelayError as exc:
+            raise SkillInputError(f"refused: {exc}")
+        return _fold_check(base, outcome, meta_host, relayed=True)
+
+    info = qb_auth.status()
+    if not info["present"]:
+        return dict(base, state="skipped", reason="no-token")
+    try:
+        realm_host = _realm_host(args, relay=False)
+    except qb_auth.AuthError as exc:
+        return dict(base, state="unavailable", reason="no-token", detail=str(exc))
+    return _run_check(text, realm_host, getattr(args, "timeout", None)
+                      or qb_solutions.DEFAULT_CHECK_TIMEOUT, base)
+
+
+def _gate_summary(gate: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The part of the gate worth keeping in JSON output and the build record."""
+    if not gate:
+        return {"ran": False, "state": "not-run"}
+    return {"ran": gate["state"] == "checked", "state": gate["state"],
+            "reason": gate.get("reason", ""), "errors": gate["errors"],
+            "warnings": gate["warnings"], "digest": gate["digest"],
+            "realm_host": gate.get("realm_host", ""), "relayed": gate.get("relayed", False),
+            "detail": gate.get("detail", "")}
+
+
+def _skip_note(gate: Dict[str, Any]) -> str:
+    if gate.get("reason") == "flag":
+        return f"--no-platform-check was given, so {UNCHECKED}"
+    return (f"no Quickbase token is stored on this machine, so {UNCHECKED}; "
+            + STORE_TOKEN_HOW)
+
+
+def _gate4_line(gate: Optional[Dict[str, Any]], findings) -> str:
+    name = "4 syntax check"
+    if gate is None:
+        return f"  {name:22} {'NOT RUN':9} fix the errors above first"
+    state = gate["state"]
+    if state == "checked":
+        line = render_gate_line(name, findings)
+        return line + (" (relayed)" if gate.get("relayed") else "")
+    if state == "skipped":
+        return f"  {name:22} {'SKIPPED':9} {_skip_note(gate)}"
+    if state == "relay-written":
+        return f"  {name:22} {'PENDING':9} text written for the relay; nothing was sent"
+    return f"  {name:22} {'NOT RUN':9} the check could not run: {gate['detail']}"
+
+
+def _plt_lines(findings) -> List[str]:
+    lines = ["QUICKBASE SYNTAX CHECK", ""]
+    for found in findings[:60]:
+        where = f" ({found['Location']})" if found.get("Location") else ""
+        lines.append(f"  [{str(found['Severity']).lower()}] {found['Code']}: "
+                     f"{found['Problem']}{where}")
+    if len(findings) > 60:
+        lines.append(f"  ... and {len(findings) - 60} more; re-run with --format json")
+    lines.append("")
+    return lines
+
+
+def _apply_gate4(args, result: Dict[str, Any], *, command: str) -> None:
+    """Run gate 4 on the finished document and fold its findings into `result`."""
+    result["platform"] = None
+    if not result["compiled"]:
+        return
+    tally = counts(result["findings"])
+    if tally["errors"] or [r for r in result["risks"] if r.severity == "error"]:
+        return   # not worth sending: fix the offline errors first
+    gate = _platform_gate(args, document_yaml(result["document"]), command=command)
+    result["platform"] = gate
+    result["findings"] = list(result["findings"]) + gate["findings"]
+
+
 def _report(result: Dict[str, Any], *, wrote: str = "") -> List[str]:
     lines: List[str] = []
 
@@ -384,13 +569,21 @@ def _report(result: Dict[str, Any], *, wrote: str = "") -> List[str]:
 
     offline = prefixed("SCH", "REF", "VAL", "STR", "FML")
     risk_errors = [risk for risk in risks if risk.severity == "error"]
+    gate = result.get("platform")
+    plt = prefixed("PLT-")
+    unchecked = bool(gate and gate["state"] == "skipped")
 
     if tally["errors"] or risk_errors:
         lines.append(f"NOT WRITTEN - {tally['errors'] + len(risk_errors)} error(s)")
+    elif gate and gate["state"] == "unavailable":
+        lines.append("NOT WRITTEN - Quickbase's syntax check could not run")
+    elif gate and gate["state"] == "relay-written":
+        lines.append("NOT WRITTEN - the text to check was written; nothing was sent")
     elif wrote:
-        lines.append(f"BUILT - wrote {wrote}")
+        lines.append(f"BUILT - wrote {wrote}" + (" (unchecked by Quickbase)" if unchecked else ""))
     else:
-        lines.append("BUILDS CLEANLY - nothing written (`check`)")
+        lines.append("PASSES THE OFFLINE GATES - nothing written (`check`)" if unchecked
+                     else "BUILDS CLEANLY - nothing written (`check`)")
     lines += ["", "GATES", "", f"  {'1 compile':22} {'PASS':9}"]
     lines.append(render_gate_line("1a requirements", prefixed("REQ", "DEC")))
     lines.append(render_gate_line("1b design review", prefixed("DSN")))
@@ -401,8 +594,26 @@ def _report(result: Dict[str, Any], *, wrote: str = "") -> List[str]:
     lines.append(render_gate_line("3b behaviour", prefixed("BHV")))
     lines.append(f"  {'3c create catalog':22} {'FAIL' if risk_errors else 'PASS':9} "
                  f"{len(risk_errors)} error(s), {len(risks) - len(risk_errors)} suspect(s)")
-    lines.append(f"  {'4 create':22} {'NOT RUN':9} `create` makes real applications")
+    lines.append(_gate4_line(gate, plt))
+    lines.append(f"  {'5 deploy':22} {'NOT RUN':9} `create` and `update` deploy to your realm")
     lines.append("")
+
+    if gate and gate["state"] != "checked":
+        lines += ["UNCHECKED: Quickbase has not checked this document; do not report it "
+                  "as checked.", ""]
+    if gate and gate["state"] == "skipped":
+        lines += [f"NOT CHECKED BY QUICKBASE: {_skip_note(gate)}.", ""]
+    if gate and gate["state"] == "unavailable":
+        lines += ["QUICKBASE'S SYNTAX CHECK COULD NOT RUN", "", f"  {gate['detail']}", "",
+                  "  Run the command again. To go on without it, pass --no-platform-check; "
+                  f"{UNCHECKED}.", ""]
+    if gate and gate["state"] == "relay-written":
+        lines += [f"wrote the exact text to check: {gate['submission']}",
+                  f"digest: {gate['digest']}", f"realm: {gate['realm_host']}", "",
+                  "Nothing has been sent. Have the extension tool POST that text to "
+                  "Quickbase's syntax check, save its JSON response unchanged to a file, "
+                  "then run this command again with --platform-response <file> "
+                  f"--submission {gate['submission']}.", ""]
 
     if prefixed("CPG"):
         lines.append("Every code page here is a DRAFT. It needs a developer's review "
@@ -429,15 +640,22 @@ def _report(result: Dict[str, Any], *, wrote: str = "") -> List[str]:
                   "fail the create.", ""]
         lines += risk_lines(risks)
 
-    if findings:
-        lines += ["FINDINGS", ""] + render_groups(group_by_code(findings))
-    elif not risks:
+    if plt:
+        lines += _plt_lines(plt)
+    other = [f for f in findings if not str(f.get("Code", "")).startswith("PLT-")]
+    if other:
+        lines += ["FINDINGS", ""] + render_groups(group_by_code(other))
+    elif not risks and not plt:
         lines += ["No findings from any gate that ran.", ""]
 
-    lines += ["", "Gate 4 is the one that matters and it is separate: only creating the "
-              "document shows that Quickbase will build it. A clean report here is "
-              "not a promise, and formula bodies in particular are read by nothing "
-              "until the create."]
+    if gate and gate["state"] == "checked" and not gate["errors"]:
+        lines += ["", "Quickbase's syntax check accepts this document. That means Quickbase "
+                  "can read it as QBL; it is not a promise that the create will succeed, "
+                  "and it does not show that the application meets its requirements."]
+    elif not gate or gate["state"] != "checked":
+        lines += ["", "Gates 1 to 3c are checks this Skill makes itself. Quickbase's own "
+                  "syntax check (gate 4) is separate, and a clean offline report is not a "
+                  "promise that Quickbase will accept the document."]
     return lines
 
 
@@ -458,6 +676,12 @@ def _payload(args, result, wrote) -> Dict[str, Any]:
         "compiled": result["compiled"],
         "compile_error": result["reason"],
         "written": wrote,
+        # False when this run wrote no document (`check`, a refusal, a relay step).
+        "document_written": bool(wrote),
+        # True whenever gate 4 did not give a clean answer from Quickbase about this
+        # exact document: skipped, `--no-platform-check`, relay text written, or no
+        # answer. An exit of 0 does not mean the document was checked; read this.
+        "unchecked": (result.get("platform") or {}).get("state") != "checked",
         "gates": {
             "compile": {"ran": True, "passed": result["compiled"]},
             "offline_and_conformance": {"counts": tally},
@@ -465,40 +689,56 @@ def _payload(args, result, wrote) -> Dict[str, Any]:
                          "summary": formula_summary(findings)},
             "create_catalog": {"ran": result["compiled"], "errors": len(risk_errors),
                                "suspects": len(risks) - len(risk_errors)},
-            "create": {"ran": False},
+            "syntax_check": _gate_summary(result.get("platform")),
+            "deploy": {"ran": False},
         },
         "findings": group_by_code(findings),
+        "syntax_check_findings": (result.get("platform") or {}).get("findings", []),
         "risks": [{"code": risk.code, "severity": risk.severity, "where": risk.location,
                    "problem": risk.problem, "fix": risk.fix} for risk in risks],
         "update_plan": result.get("update_plan"),
         "traceability": result.get("traceability"),
         "blocking": bool(not result["compiled"] or tally["errors"] or risk_errors),
+        # Quickbase's syntax check was asked for and could not be had.
+        "check_unavailable": bool((result.get("platform") or {}).get("state") == "unavailable"),
     }
+
+
+def _exit_for(payload: Dict[str, Any]) -> int:
+    if payload["blocking"]:
+        return EXIT_FINDINGS
+    return EXIT_INPUT if payload["check_unavailable"] else EXIT_OK
 
 
 def _check(args) -> int:
     spec = _load_spec(args.spec)
     result = _run_gates(spec, conformance_codes=_conformance_codes(args))
     _reconcile(args, result, spec)
+    _apply_gate4(args, result, command="check")
     payload = _payload(args, result, wrote="")
     emit(payload, _report(result), args.format)
-    return EXIT_FINDINGS if payload["blocking"] else EXIT_OK
+    return _exit_for(payload)
 
 
 def _build(args) -> int:
     spec = _load_spec(args.spec)
     result = _run_gates(spec, conformance_codes=_conformance_codes(args))
     _reconcile(args, result, spec)
+    _apply_gate4(args, result, command="build")
     payload = _payload(args, result, wrote="")
-    if payload["blocking"]:
+    gate = result.get("platform")
+    if payload["blocking"] or payload["check_unavailable"] or (
+            gate and gate["state"] == "relay-written"):
         emit(payload, _report(result), args.format)
-        return EXIT_FINDINGS
+        return _exit_for(payload)
 
     out_path = Path(args.out) if args.out else Path("app.qbl.yaml")
     out_path.write_text(document_yaml(result["document"]))
     deployed = Path(args.deployed) if args.deployed else None
-    record = qb_update.write_build_record(out_path, deployed=deployed)
+    record = qb_update.write_build_record(out_path, deployed=deployed,
+                                          syntax_check=_gate_summary(gate))
     payload["written"] = str(out_path)
+    payload["document_written"] = True
     payload["build_record"] = str(qb_update.build_record_path(out_path))
     lines = _report(result, wrote=out_path.name)
     if deployed is not None and not (record["deployed"] or {}).get("solution_id"):
@@ -596,10 +836,10 @@ def _template(args) -> int:
 
 
 # --------------------------------------------------------------------------
-# create: validate by building the real thing
+# create: deploy a document that has passed every gate
 # --------------------------------------------------------------------------
 
-def _ledger_path(args, anchor: Optional[Path] = None) -> Path:
+def _ledger_path(args) -> Path:
     """One ledger for the workflow: `--ledger`, else `qbl-cleanup.json` in the cwd."""
     if getattr(args, "ledger", None):
         return Path(args.ledger)
@@ -607,7 +847,7 @@ def _ledger_path(args, anchor: Optional[Path] = None) -> Path:
 
 
 def _sent_call(ledger_path: Path, *, purpose: str, app_name: str, source_sha: str,
-               sent_sha: str, realm_host: str, call: str, intent: str, send):
+               sent_sha: str, realm_host: str, call: str, send):
     """Write a PENDING entry, make the request, then update that entry.
 
     `(entry, outcome)`. If the request never left (no usable credential) the
@@ -622,7 +862,7 @@ def _sent_call(ledger_path: Path, *, purpose: str, app_name: str, source_sha: st
     except (qb_auth.AuthError, SkillInputError):
         cleanup_ledger.discard(ledger_path, entry["id"])
         raise
-    return cleanup_ledger.finish(ledger_path, entry["id"], outcome, intent=intent), outcome
+    return cleanup_ledger.finish(ledger_path, entry["id"], outcome), outcome
 
 
 def _realm_host(args, *, relay: bool) -> str:
@@ -639,10 +879,13 @@ def _realm_host(args, *, relay: bool) -> str:
         try:
             return qb_auth.stored_realm_host()
         except qb_auth.AuthError:
-            raise SkillInputError("pass --realm <realm> for a relayed create: the extension "
+            raise SkillInputError("pass --realm <realm> for a relayed call: the extension "
                                   "sends it, and this machine holds no stored token to read "
                                   "the realm from")
-    stored = qb_auth.stored_realm_host()
+    try:
+        stored = qb_auth.stored_realm_host()
+    except qb_auth.AuthError as exc:
+        raise SkillInputError(str(exc))
     if given and given != stored:
         raise SkillInputError(f"the stored token is for {stored}, not {given}; a user "
                               "token works only in its own realm")
@@ -665,9 +908,7 @@ def _outcome_lines(outcome: qb_solutions.Outcome, *, name: str, realm_host: str)
     for app_id in outcome.app_ids:
         lines.append(f"  app: {cleanup_ledger.app_link(realm_host, app_id)}")
     if outcome.outcome == qb_solutions.TIMEOUT:
-        lines += ["", cleanup_ledger.TIMEOUT_NOTE,
-                  "Run `build_qbl.py probe <spec.py>` to find which part of the document "
-                  "the platform cannot build."]
+        lines += ["", cleanup_ledger.TIMEOUT_NOTE]
     elif outcome.outcome == qb_solutions.ERROR:
         lines += ["", outcome.detail or "no readable answer", cleanup_ledger.ERROR_NOTE]
     if outcome.findings:
@@ -677,11 +918,33 @@ def _outcome_lines(outcome: qb_solutions.Outcome, *, name: str, realm_host: str)
         "failure in creating one of the resources" in f.get("Problem", "")
         for f in outcome.findings if f.get("Severity") != "Warning") and outcome.findings
     if nameless:
-        lines += ["That message names no resource. Run `build_qbl.py probe <spec.py>` to "
-                  "localise it.", ""]
+        lines += ["That message names no resource. Re-run `check` and read the "
+                  "create-failure catalog (gate 3c) for this document; if it lists "
+                  "nothing, simplify the part of the spec added most recently and build "
+                  "again.", ""]
     for hint in outcome.hints:
         lines.append(f"  hint: {hint}")
     return lines
+
+
+def _relayed_check_ok(path: Path, text: str, realm_host: str) -> Optional[str]:
+    """Why a relayed create may not go ahead, or `None` if the document was checked.
+
+    A relayed create has no token here, so the syntax check cannot be run by this
+    script. It goes ahead only when `build` recorded a clean check of exactly this
+    document (a check made by relay, or one made with a stored token).
+    """
+    record = qb_update.read_json(qb_update.build_record_path(path)) or {}
+    check = record.get("syntax_check") or {}
+    if (record.get("document_sha256") == sha256_file(path)
+            and check.get("state") == "checked" and check.get("errors", 1) == 0
+            and check.get("digest") == submission_digest(text)
+            and check.get("realm_host") == realm_host):
+        return None
+    return ("this relayed create has no recorded clean syntax check for this exact "
+            "document in this realm. Build it with `build ... --write-submission` and "
+            "`--platform-response` so Quickbase's check is recorded, or pass "
+            f"--no-platform-check to deploy it anyway ({UNCHECKED}).")
 
 
 def _create(args) -> int:
@@ -700,44 +963,86 @@ def _create(args) -> int:
         return EXIT_FINDINGS
 
     source_sha = sha256_file(path)
-    source_text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8")
     app_name = application_name(document)
-    sent_name = app_name
-    purpose = "attempt"
-    if args.intent == "edit":
-        purpose = "validation-copy"
-        sent_name = f"{app_name} (validation copy {utc_stamp()})"
-    elif args.name_suffix:
-        suffix = utc_stamp() if args.name_suffix is True else args.name_suffix
-        sent_name = f"{app_name} ({suffix})"
-    text = renamed_text(document, sent_name) if sent_name != app_name else source_text
-    ledger_path = _ledger_path(args, path)
+    purpose = "deliverable"
+    ledger_path = _ledger_path(args)
     cleanup_ledger.preflight(ledger_path)   # a corrupt ledger refuses before any request
     relay = relay_out or relay_in
     realm_host = _realm_host(args, relay=relay)
+    # A second create of the same document in the same realm makes a second real
+    # application. Refuse unless the user said, in so many words, to deploy another.
+    earlier = None if relay_in else cleanup_ledger.earlier_create(
+        cleanup_ledger.load(ledger_path), source_sha, realm_host)
+    if earlier is not None and not getattr(args, "again", False):
+        where = earlier.get("solution_id") or f"entry #{earlier['id']}"
+        emit({"sent": False, "earlier_solution_id": earlier.get("solution_id", ""),
+              "earlier_entry": earlier["id"]},
+             [f"NOT SENT - this document was already created in {realm_host} "
+              f"(solution id {where}, ledger entry #{earlier['id']}).", "",
+              "A second create makes a second real application. To deploy another copy "
+              "on purpose, run the command again with --again; the earlier one is then "
+              "listed by `cleanup` as superseded, so that you can delete one of them.", "",
+              "Nothing was sent, so nothing needs deleting."], args.format)
+        return EXIT_FINDINGS
     submission = Path(args.submission) if args.submission else path.parent / "qbl-submission.yaml"
+
+    # Gate 4. Nothing is sent to /v1/solutions unless Quickbase's syntax check has
+    # accepted this exact text, or the caller said, in so many words, to skip it.
+    if args.no_platform_check:
+        gate = dict(_gate_base(text), state="skipped", reason="flag", realm_host=realm_host)
+    elif relay:
+        why = _relayed_check_ok(path, text, realm_host)
+        if why:
+            emit({"sent": False, "syntax_check": {"state": "not-recorded"}},
+                 ["NOT SENT - " + why, "", "Nothing was sent to Quickbase, so nothing "
+                  "needs deleting."], args.format)
+            return EXIT_INPUT
+        gate = dict(_gate_base(text), state="checked", realm_host=realm_host, relayed=True)
+    else:
+        gate = _run_check(text, realm_host, args.timeout)
+    if gate["state"] == "unavailable" or gate["errors"]:
+        if gate["state"] == "unavailable":
+            lines = ["NOT SENT - Quickbase's syntax check could not run", "",
+                     f"  {gate['detail']}", "",
+                     "Try again. To deploy without it, pass --no-platform-check; "
+                     f"{UNCHECKED}."]
+        else:
+            lines = [f"NOT SENT - Quickbase's syntax check found {gate['errors']} error(s)", ""]
+            lines += _plt_lines(gate["findings"])
+            lines.append("Fix the spec and rebuild.")
+        lines += ["", "Nothing was sent to /v1/solutions, so nothing needs deleting."]
+        emit({"sent": False, "syntax_check": _gate_summary(gate),
+              "findings": group_by_code(gate["findings"])}, lines, args.format)
+        return EXIT_FINDINGS if gate["state"] == "checked" else EXIT_INPUT
+    check_lines = ([f"Syntax check: {_skip_note(gate)}."] if gate["state"] == "skipped" else
+                   [f"Syntax check: Quickbase accepts the document ({gate['warnings']} "
+                    "warning(s))."])
+    if gate["state"] == "checked" and gate["warnings"]:
+        check_lines += [""] + _plt_lines(gate["findings"])
 
     if relay_out:
         target = Path(args.write_submission)
         target.write_text(text, encoding="utf-8")
         # The extension is about to send this text, so the entry is written now.
         pending = cleanup_ledger.begin(
-            ledger_path, purpose=purpose, app_name=sent_name, source_sha256=source_sha,
+            ledger_path, purpose=purpose, app_name=app_name, source_sha256=source_sha,
             sent_sha256=sha256_text(text), realm_host=realm_host, relay=True)
         Path(str(target) + ".json").write_text(json.dumps({
-            "text_sha256": sha256_text(text), "app_name": sent_name,
-            "intent": args.intent, "source_sha256": source_sha, "realm_host": realm_host,
+            "text_sha256": sha256_text(text), "app_name": app_name,
+            "source_sha256": source_sha, "realm_host": realm_host,
             "entry": pending["id"], "document": str(path)}, indent=2) + "\n",
             encoding="utf-8")
-        lines = [f"wrote the exact text to send: {target}",
+        lines = check_lines + ["", f"wrote the exact text to send: {target}",
                  f"sha256: {sha256_text(text)}",
-                 f"application name in it: {sent_name!r}",
+                 f"application name in it: {app_name!r}",
                  f"realm: {realm_host}", "",
                  "Nothing has been sent. Have the extension tool POST that text, save its "
                  "JSON response unchanged to a file, then run this command again with "
                  f"--platform-response <file> --submission {target}."]
-        emit({"submission": str(target), "sha256": sha256_text(text), "app_name": sent_name,
-              "realm_host": realm_host}, lines, args.format)
+        emit({"submission": str(target), "sha256": sha256_text(text), "app_name": app_name,
+              "realm_host": realm_host, "syntax_check": _gate_summary(gate),
+              "unchecked": gate["state"] != "checked"}, lines, args.format)
         return EXIT_OK
 
     if relay_in:
@@ -761,82 +1066,71 @@ def _create(args) -> int:
             outcome = qb_solutions.ingest_platform_response(saved, text)
         except qb_solutions.RelayError as exc:
             print(f"refused: {exc}", file=sys.stderr)
-            return EXIT_FINDINGS
-        # The sidecar is data to check, not instructions: the purpose comes from
-        # --intent only, and the realm is validated again.
-        sent_name = str(meta.get("app_name") or sent_name)
+            return EXIT_INPUT   # could not answer: nothing was recorded as an outcome
+        # The sidecar is data to check, not instructions: the purpose is always
+        # `deliverable`, and the realm is validated again.
+        app_name = str(meta.get("app_name") or app_name)
         try:
             meta_host = qb_auth.normalize_realm(meta.get("realm_host")).host
         except qb_auth.AuthError:
             raise SkillInputError("the submission's realm is not a valid realm host")
-        if getattr(args, "realm", None) and meta_host != realm_host:
-            raise SkillInputError("--realm is not the realm the submission was written for")
+        # Always compared, whether or not --realm was given: the realm the submission
+        # names must be the realm this run targets and, unless the check was skipped
+        # on purpose, the realm the recorded check was made for.
+        if meta_host != realm_host:
+            raise SkillInputError(f"the submission was written for {meta_host}, but this "
+                                  f"run targets {realm_host}")
+        if not args.no_platform_check:
+            recorded = ((qb_update.read_json(qb_update.build_record_path(path)) or {})
+                        .get("syntax_check") or {}).get("realm_host")
+            if recorded != meta_host:
+                raise SkillInputError("the submission names a realm other than the one the "
+                                      "recorded syntax check was made for")
         realm_host = meta_host
         pending_id = meta.get("entry")
-        pending = next((e for e in cleanup_ledger.load(ledger_path)["entries"]
+        known = cleanup_ledger.load(ledger_path)["entries"]
+        mine = next((e for e in known if e.get("id") == pending_id), None)
+        if mine is not None and mine.get("outcome") != cleanup_ledger.PENDING:
+            raise SkillInputError(
+                f"ledger entry #{pending_id} for this submission is already finished "
+                f"({mine.get('outcome')}); this response was ingested before. Nothing was "
+                "changed. To deploy again, write a new submission.")
+        if outcome.solution_id and any(e.get("solution_id") == outcome.solution_id
+                                       for e in known):
+            raise SkillInputError(
+                f"solution {outcome.solution_id} is already in the ledger; nothing was "
+                "changed.")
+        pending = next((e for e in known
                         if e.get("id") == pending_id and e.get("outcome") ==
                         cleanup_ledger.PENDING and e.get("relay")
                         and e.get("sent_sha256") == sha256_text(text)
                         and e.get("source_sha256") == source_sha), None)
         if pending is None:
             pending = cleanup_ledger.begin(
-                ledger_path, purpose=purpose, app_name=sent_name, source_sha256=source_sha,
+                ledger_path, purpose=purpose, app_name=app_name, source_sha256=source_sha,
                 sent_sha256=sha256_text(text), realm_host=realm_host, relay=True)
-        entry = cleanup_ledger.finish(ledger_path, pending["id"], outcome, intent=args.intent)
+        entry = cleanup_ledger.finish(ledger_path, pending["id"], outcome)
     else:
         entry, outcome = _sent_call(
-            ledger_path, purpose=purpose, app_name=sent_name, source_sha=source_sha,
+            ledger_path, purpose=purpose, app_name=app_name, source_sha=source_sha,
             sent_sha=sha256_text(text), realm_host=realm_host, call=cleanup_ledger.POST_CALL,
-            intent=args.intent,
             send=lambda: qb_solutions.create(text, realm_host=realm_host,
                                              timeout=args.timeout))
 
-    lines = _outcome_lines(outcome, name=sent_name, realm_host=realm_host)
+    lines = check_lines + [""] + _outcome_lines(outcome, name=app_name, realm_host=realm_host)
     lines += ["", f"ledger entry #{entry['id']} ({entry['purpose']}) in {ledger_path}"]
-    if entry["purpose"] == "deliverable":
+    if outcome.clean:
         lines.append("This is the application you asked for; it is not on the cleanup list.")
-    elif outcome.clean and args.intent == "edit":
-        lines += ["This is a validation copy of the edit. The deployed application has not "
-                  "been touched. Delete the copy when you are done (see `cleanup`)."]
     payload = {**outcome.as_dict(), "ledger": str(ledger_path), "entry": entry["id"],
-               "purpose": entry["purpose"], "app_name": sent_name, "realm_host": realm_host}
+               "purpose": entry["purpose"], "app_name": app_name, "realm_host": realm_host,
+               "syntax_check": _gate_summary(gate), "unchecked": gate["state"] != "checked"}
     emit(payload, lines, args.format)
     return EXIT_OK if outcome.clean else EXIT_FINDINGS
 
 
 # --------------------------------------------------------------------------
-# probe, fetch-deployed, update, cleanup
+# fetch-deployed, update, cleanup
 # --------------------------------------------------------------------------
-
-def _probe(args) -> int:
-    spec_path = Path(args.spec)
-    spec = _load_spec(args.spec)
-    realm_host = _realm_host(args, relay=False)
-    ledger_path = _ledger_path(args, spec_path)
-    cleanup_ledger.preflight(ledger_path)   # a corrupt ledger refuses before any request
-    spec_sha = sha256_file(spec_path)
-    stamp = utc_stamp()
-
-    def create(document, name, label):
-        text = document_yaml(document)
-        _, outcome = _sent_call(
-            ledger_path, purpose="probe", app_name=name, source_sha=spec_sha,
-            sent_sha=sha256_text(text), realm_host=realm_host, call=cleanup_ledger.POST_CALL,
-            intent="", send=lambda: qb_solutions.create(text, realm_host=realm_host,
-                                                         timeout=args.timeout))
-        return outcome
-
-    report = qb_probe.run_probe(spec, stamp=stamp, create=create, gates=document_gates,
-                                compile_fn=compile_app, max_creates=args.max_creates)
-    lines = report.lines() + [""] + cleanup_ledger.cleanup_lines(
-        cleanup_ledger.load(ledger_path))
-    payload = {"creates": report.creates, "floor_failed": report.floor_failed,
-               "family": report.localised_family, "items": report.localised_items,
-               "exact": report.exact, "stopped": report.stopped, "ledger": str(ledger_path),
-               "rungs": [r.__dict__ for r in report.results]}
-    emit(payload, lines, args.format)
-    return EXIT_OK if (report.localised_family or report.floor_failed) else EXIT_FINDINGS
-
 
 def _fetch_deployed(args) -> int:
     qb_solutions.validate_solution_id(args.solution_id)
@@ -862,10 +1156,24 @@ def _fetch_deployed(args) -> int:
     return EXIT_OK
 
 
+def _read_as_guarded(path: Path, guarded_sha: str) -> str:
+    """The document's text, only if it is still exactly what `check_guards` hashed."""
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise qb_update.UpdateRefused(f"cannot read {path.name} as UTF-8 text: {exc}")
+    if sha256_text(text) != guarded_sha:
+        raise qb_update.UpdateRefused(
+            f"{path.name} changed after the update guards read it, so the text that was "
+            "checked is not the text the guards approved. Nothing was changed; build it "
+            "again and run the command again.")
+    return text
+
+
 def _update(args) -> int:
     path = Path(args.document)
     dry_run = bool(getattr(args, "dry_run", False))
-    ledger_path = _ledger_path(args, path)
+    ledger_path = _ledger_path(args)
     qb_solutions.validate_solution_id(args.solution_id)
     results: List[str] = []
     try:
@@ -880,13 +1188,32 @@ def _update(args) -> int:
             solution_id=args.solution_id, confirm=args.confirm, document=path,
             ledger_path=ledger_path, realm_host=realm_host,
             require_confirm=not dry_run, results=results)
+        # One read of the bytes the guards hashed: the text that is checked and the
+        # text that is PUT are exactly these, or nothing is sent.
+        text = _read_as_guarded(path, checked.source_sha256)
         document = load_document(str(path))
+        _read_as_guarded(path, checked.source_sha256)   # and still, after parsing
         gated = document_gates(document)
         if not gated["passed"]:
             raise qb_update.UpdateRefused(
                 f"the document now fails {gated['errors']} offline gate error(s); fix it, "
-                "validate it again, then update.")
+                "rebuild it, then update.")
         results.append("the document passes the offline gates")
+        # Gate 4, before the dry run and again before the PUT: both run this code.
+        # It checks the exact text a PUT would send. There is no way to skip it.
+        gate = _run_check(text, realm_host, args.timeout)
+        if gate["state"] == "unavailable":
+            raise qb_update.UpdateRefused(
+                "Quickbase's syntax check could not run, so this document cannot be "
+                f"checked before it replaces a deployed solution: {gate['detail']} "
+                "Nothing was changed. Run the command again.")
+        if gate["errors"]:
+            raise qb_update.UpdateRefused(
+                f"Quickbase's syntax check found {gate['errors']} error(s) in this document; "
+                "fix the spec, rebuild, then update. Nothing was changed.\n"
+                + "\n".join(_plt_lines(gate["findings"])))
+        results.append("Quickbase's syntax check accepts the document "
+                       f"({gate['warnings']} warning(s))")
         # Re-fetch the deployed solution: it must still be the export this was built with.
         fetched = qb_update.read_json(qb_update.deployed_record_path(checked.deployed_export)) or {}
         status, fresh, timed_out = qb_solutions.export(
@@ -902,7 +1229,7 @@ def _update(args) -> int:
                 "the deployed solution has changed since the export this document was "
                 f"built against (its sha256 differs). Run `fetch-deployed {args.solution_id} "
                 f"--out {checked.deployed_export.name} --force` and rebuild the document, "
-                "then validate and update.")
+                "then update.")
         results.append("the deployed solution still matches the export it was built against")
         fresh_sha = sha256_text(fresh)
         if not dry_run:
@@ -933,7 +1260,8 @@ def _update(args) -> int:
         lines = [f"DRY RUN - update of solution {args.solution_id} on {realm_host}", "",
                  "Nothing was updated or created; the dry run itself is noted in the ledger "
                  "(it unlocks `update` for 60 minutes, for this document only). The deployed "
-                 "solution was read once (GET) to build this preview.", "", "GUARDS"]
+                 "solution was read once (GET) and the document was sent to Quickbase's "
+                 "syntax check, which changes nothing.", "", "GUARDS"]
         lines += [f"  ok: {line}" for line in results]
         lines += ["  (--confirm is not needed for a dry run)", "", "DELETION PREVIEW"]
         lines += qb_update.preview_lines(rows)
@@ -946,11 +1274,10 @@ def _update(args) -> int:
     lines = [f"UPDATING solution {args.solution_id} on {realm_host}", ""]
     lines += qb_update.preview_lines(rows)
     print("\n".join(lines))
-    text = path.read_text(encoding="utf-8")
     entry, outcome = _sent_call(
         ledger_path, purpose="update", app_name=application_name(document),
         source_sha=checked.source_sha256, sent_sha=checked.source_sha256,
-        realm_host=realm_host, call=cleanup_ledger.PUT_CALL, intent="edit",
+        realm_host=realm_host, call=cleanup_ledger.PUT_CALL,
         send=lambda: qb_solutions.update(
             args.solution_id, text, realm_host=realm_host,
             qbl_version=str(document.get("Version") or QBL_VERSION), timeout=args.timeout))
@@ -1010,10 +1337,23 @@ def _selftest(args) -> int:
         gated = document_gates(result["document"])
         checks.append(("the document-level gates pass it", gated["passed"],
                        f"{gated['errors']} error(s)"))
-        ladder = qb_probe.build_ladder(spec, "selftest")
-        checks.append(("the probe ladder builds a floor and a rung per family",
-                       len(ladder) >= 2 and ladder[0].family == "floor",
-                       f"{len(ladder)} rung(s)"))
+        digest = submission_digest(text)
+        answered = qb_solutions.ingest_syntax_response(
+            {"http_status": 207, "sha256": digest,
+             "body": {"errors": ["BadProperty: KeyField in $Table_X at Line 95, Column 20"],
+                      "warnings": []}}, text)
+        found = answered.findings[0] if answered.findings else {}
+        checks.append(("a relayed syntax-check answer becomes a PLT finding with its line",
+                       answered.state == qb_solutions.CHECKED and answered.error_count == 1
+                       and found.get("Code") == "PLT-BadProperty" and found.get("Line") == 95,
+                       str(found.get("Code"))))
+        try:
+            qb_solutions.ingest_syntax_response({"sha256": "0" * 64, "body": {"errors": []}}, text)
+            refused_other = False
+        except qb_solutions.RelayError:
+            refused_other = True
+        checks.append(("a syntax-check answer for another document is refused",
+                       refused_other, ""))
 
     refused = _run_gates(
         AppSpec(name="Refusal check",
@@ -1070,14 +1410,15 @@ def _selftest(args) -> int:
 
     with tempfile.TemporaryDirectory() as scratch:
         ledger = Path(scratch) / cleanup_ledger.LEDGER_NAME
-        cleanup_ledger.record(ledger, purpose="attempt", app_name="A", source_sha256="a",
+        cleanup_ledger.record(ledger, purpose="deliverable", app_name="A", source_sha256="a",
                               sent_sha256="a", realm_host="example.quickbase.com",
-                              outcome=created, intent="new")
-        cleanup_ledger.record(ledger, purpose="attempt", app_name="A", source_sha256="a",
+                              outcome=created)
+        cleanup_ledger.record(ledger, purpose="deliverable", app_name="A", source_sha256="a",
                               sent_sha256="a", realm_host="example.quickbase.com",
-                              outcome=hung, intent="new")
+                              outcome=hung)
         data = cleanup_ledger.load(ledger)
-        checks.append(("the ledger keeps the deliverable off the cleanup list",
+        checks.append(("the ledger keeps a created deliverable off the cleanup list and "
+                       "lists one that timed out",
                        data["entries"][0]["purpose"] == "deliverable"
                        and [e["outcome"] for e in cleanup_ledger.to_delete(data)] == ["TIMEOUT"],
                        ""))
@@ -1098,6 +1439,21 @@ def _selftest(args) -> int:
 
 def _add_gate_arguments(parser) -> None:
     parser.add_argument("--format", choices=("text", "json"), default="text")
+    parser.add_argument("--no-platform-check", action="store_true",
+                        help="skip Quickbase's syntax check (gate 4); the output says the "
+                             "document is unchecked by Quickbase")
+    parser.add_argument("--realm", default=None,
+                        help="the realm; the stored token's realm is used when omitted. "
+                             "Needed only for a relayed check")
+    parser.add_argument("--timeout", type=int, default=qb_solutions.DEFAULT_CHECK_TIMEOUT,
+                        help="seconds to wait for the syntax check, in all (default: %(default)s)")
+    parser.add_argument("--write-submission", default=None, metavar="FILE",
+                        help="relay, step 1: write the exact text to check, with its digest, "
+                             "and stop")
+    parser.add_argument("--platform-response", default=None, metavar="FILE",
+                        help="relay, step 2: ingest the saved syntax-check response")
+    parser.add_argument("--submission", default=None, metavar="FILE",
+                        help="the file --write-submission wrote (for --platform-response)")
     parser.add_argument("--conformance-codes", default=None,
                         help="comma-separated conformance codes (default: GEN001,GEN003; "
                              "add GEN002 to review a type's shape)")
@@ -1110,7 +1466,7 @@ def _add_gate_arguments(parser) -> None:
                              "repeatable")
 
 
-def _add_call_arguments(parser) -> None:
+def _add_call_arguments(parser, *, relays: bool = False) -> None:
     parser.add_argument("--format", choices=("text", "json"), default="text")
     parser.add_argument("--timeout", type=int, default=qb_solutions.DEFAULT_TIMEOUT,
                         help="seconds to wait for Quickbase (default: %(default)s)")
@@ -1118,13 +1474,14 @@ def _add_call_arguments(parser) -> None:
                         help=f"cleanup ledger (default: ./{cleanup_ledger.LEDGER_NAME}, the "
                              "current directory, for every subcommand)")
     parser.add_argument("--realm", default=None,
-                        help="the realm; the stored token's realm is used when omitted. "
-                             "Needed only for a relayed create")
+                        help="the realm; the stored token's realm is used when omitted"
+                             + (". Needed only for a relayed create" if relays else ""))
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
-        description="Build Quickbase QBL from an AppSpec, and validate it by creating it.")
+        description="Build Quickbase QBL from an AppSpec, check it with Quickbase's syntax "
+                    "check, and deploy it.")
     subcommands = parser.add_subparsers(dest="command", required=True)
 
     template = subcommands.add_parser("template", help="print a starter spec file")
@@ -1166,30 +1523,24 @@ def main(argv=None) -> int:
     review.set_defaults(handler=_review)
 
     create = subcommands.add_parser(
-        "create", help="create the document in your realm to validate it (makes a real app)")
+        "create", help="deploy the document: one real application in your realm, after "
+                       "the offline gates and Quickbase's syntax check are clean")
     create.add_argument("document", help="a built QBL file")
-    create.add_argument("--intent", choices=("new", "edit"), required=True,
-                        help="new: the latest clean create is your application. edit: the "
-                             "app is created as a clearly named validation copy and "
-                             "nothing is a deliverable but the successful update")
-    create.add_argument("--name-suffix", nargs="?", const=True, default=None, metavar="TEXT",
-                        help="append TEXT (default: a UTC stamp) to the application name")
+    create.add_argument("--no-platform-check", action="store_true",
+                        help="deploy without Quickbase's syntax check; the output says the "
+                             "document is unchecked by Quickbase")
     create.add_argument("--write-submission", default=None, metavar="FILE",
                         help="relay, step 1: write the exact text to send and stop")
     create.add_argument("--platform-response", default=None, metavar="FILE",
                         help="relay, step 2: ingest the extension's saved JSON response")
     create.add_argument("--submission", default=None, metavar="FILE",
                         help="the file --write-submission wrote (for --platform-response)")
-    _add_call_arguments(create)
+    create.add_argument("--again", action="store_true",
+                        help="deploy this document again although the ledger shows it was "
+                             "already created in this realm; the earlier application is "
+                             "then listed by `cleanup` as superseded")
+    _add_call_arguments(create, relays=True)
     create.set_defaults(handler=_create)
-
-    probe = subcommands.add_parser(
-        "probe", help="localise a hang or an unnamed failure with a ladder of creates")
-    probe.add_argument("spec", help="path to a Python file defining SPEC")
-    probe.add_argument("--max-creates", type=int, default=12,
-                       help="most applications to create (default: %(default)s)")
-    _add_call_arguments(probe)
-    probe.set_defaults(handler=_probe)
 
     fetch = subcommands.add_parser(
         "fetch-deployed", help="export a deployed solution as QBL (read-only)")
@@ -1202,7 +1553,7 @@ def main(argv=None) -> int:
     fetch.set_defaults(handler=_fetch_deployed)
 
     update = subcommands.add_parser(
-        "update", help="PUT a validated document over a deployed solution")
+        "update", help="PUT a checked document over a deployed solution")
     update.add_argument("solution_id")
     update.add_argument("document", help="the document built with --deployed")
     update.add_argument("--confirm", default=None, metavar="SOLUTION_ID",
@@ -1214,7 +1565,7 @@ def main(argv=None) -> int:
     update.set_defaults(handler=_update)
 
     cleanup = subcommands.add_parser(
-        "cleanup", help="list the applications you still need to delete")
+        "cleanup", help="list the applications that may still need attention")
     cleanup.add_argument("--ledger", default=None,
                          help=f"default: ./{cleanup_ledger.LEDGER_NAME} (the current directory)")
     cleanup.add_argument("--mark-deleted", default=None, metavar="SOLUTION_ID",

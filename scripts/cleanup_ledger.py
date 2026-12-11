@@ -1,9 +1,9 @@
 """The record of every platform call that may have created an application.
 
-Creating to validate leaves real applications in the user's realm, and there is
-no delete call here: the user deletes them in Quickbase. So every call that may
-have created something is written down, with a link, and `cleanup` lists what is
-still there.
+A create makes a real application in the user's realm, and there is no delete
+call here: the user deletes it in Quickbase if they do not want it. So every call
+that may have created something is written down, with a link, and `cleanup`
+lists what may still be there and is not a finished deliverable.
 
 The entry is written BEFORE the request, as `PENDING`, and the same entry is
 updated with the outcome afterwards. A process killed mid-request leaves a
@@ -17,10 +17,13 @@ otherwise. An entry holds:
     outcome, solution_id, app_ids, links, errors, warnings, note, relay,
     digest_verified, deleted_at
 
-`purpose` is `attempt`, `validation-copy`, `probe`, `update` or `deliverable`.
-Only `deliverable` entries are left out of the cleanup list. With `--intent new`
-the deliverable is the latest clean create; with `--intent edit` nothing is a
-deliverable except a successful PUT.
+New entries have purpose `deliverable` (the one create of the application that
+was asked for) or `update` (a PUT that did not succeed; a PUT that did is a
+`deliverable`). A `deliverable` whose create completed (`CREATED`) is left out of
+the cleanup list; one that timed out, errored, was rejected with ids, or was never
+finished is listed, because an application may exist.
+
+Ledgers written by version 1.1 and earlier also hold `attempt`, `validation-copy` and `probe` entries; they are read and listed like any other.
 
 Load-modify-save runs under an exclusive lock file, so two processes cannot
 lose each other's entries or issue the same entry id.
@@ -41,7 +44,8 @@ from qb_common import SkillInputError, utc_now
 from qb_solutions import CREATED, ERROR, REJECTED, TIMEOUT, UPDATED, Outcome
 
 LEDGER_NAME = "qbl-cleanup.json"
-PURPOSES = ("attempt", "validation-copy", "probe", "update", "deliverable")
+# What new entries carry. Older ledgers may hold others; they are read as they are.
+PURPOSES = ("deliverable", "update")
 PENDING = "PENDING"
 PUT_CALL = "PUT update"
 POST_CALL = "POST create"
@@ -61,7 +65,7 @@ PUT_NOTE = ("An update was started and its outcome is unknown. Nothing here need
             "deleting; export the deployed solution to see whether it was applied.")
 
 
-def default_path(document: Optional[Path] = None) -> Path:
+def default_path() -> Path:
     """The one ledger for the workflow: `qbl-cleanup.json` in the working directory."""
     return Path.cwd() / LEDGER_NAME
 
@@ -211,7 +215,8 @@ def begin(path: Path, *, purpose: str, app_name: str, source_sha256: str,
           relay: bool = False) -> Dict[str, Any]:
     """Write a `PENDING` entry before the request is made, and return it."""
     if purpose not in PURPOSES:
-        raise ValueError(f"unknown purpose {purpose!r}")
+        raise ValueError(f"unknown purpose {purpose!r}: new entries are "
+                         f"{' or '.join(PURPOSES)}")
     with locked(path):
         ledger = load(path)
         entry = {
@@ -251,14 +256,11 @@ def discard(path: Path, entry_id: int) -> None:
             save(path, ledger)
 
 
-def finish(path: Path, entry_id: int, outcome: Outcome, *, intent: str = "",
-           ) -> Dict[str, Any]:
+def finish(path: Path, entry_id: int, outcome: Outcome) -> Dict[str, Any]:
     """Update the `PENDING` entry `entry_id` with the outcome.
 
-    Purpose rules: a clean create with `--intent new` becomes the deliverable and
-    any earlier create-deliverable goes back on the cleanup list as an attempt;
-    with `--intent edit` a create is never a deliverable; a PUT is the
-    deliverable only when it succeeded.
+    A create keeps the purpose it was begun with. A PUT is the deliverable only
+    when it succeeded.
     """
     with locked(path):
         ledger = load(path)
@@ -266,21 +268,13 @@ def finish(path: Path, entry_id: int, outcome: Outcome, *, intent: str = "",
         if entry is None:
             raise SkillInputError(f"ledger entry #{entry_id} is missing from {path}")
         call = entry.get("call", POST_CALL)
-        purpose = entry.get("purpose", "attempt")
+        purpose = entry.get("purpose", "deliverable")
         note = ""
         if call == PUT_CALL:
             purpose = "deliverable" if outcome.outcome == "UPDATED" else "update"
             if outcome.outcome in (TIMEOUT, ERROR):
                 note = PUT_NOTE
         else:
-            if purpose == "deliverable":
-                purpose = "attempt"
-            if purpose == "attempt" and intent == "new" and outcome.clean:
-                for other in ledger["entries"]:
-                    if (other is not entry and other.get("purpose") == "deliverable"
-                            and other.get("call", POST_CALL) == POST_CALL):
-                        other["purpose"] = "attempt"
-                purpose = "deliverable"
             if outcome.outcome == TIMEOUT:
                 note = TIMEOUT_NOTE
             elif outcome.outcome == ERROR:
@@ -303,19 +297,55 @@ def finish(path: Path, entry_id: int, outcome: Outcome, *, intent: str = "",
 
 def record(path: Path, *, purpose: str, app_name: str, source_sha256: str,
            sent_sha256: str, realm_host: str, outcome: Outcome,
-           intent: str = "", call: str = POST_CALL, relay: bool = False) -> Dict[str, Any]:
+           call: str = POST_CALL, relay: bool = False) -> Dict[str, Any]:
     """`begin` then `finish`, for an outcome already in hand (a relayed answer)."""
     entry = begin(path, purpose=purpose, app_name=app_name, source_sha256=source_sha256,
                   sent_sha256=sent_sha256, realm_host=realm_host, call=call, relay=relay)
-    return finish(path, entry["id"], outcome, intent=intent)
+    return finish(path, entry["id"], outcome)
+
+
+def _live_creates(ledger: Dict[str, Any], source_sha256: str, realm_host: str
+                  ) -> List[Dict[str, Any]]:
+    """Completed, not-deleted creates of this exact document in this realm, oldest first."""
+    found = [e for e in ledger["entries"]
+             if e.get("call", POST_CALL) == POST_CALL and e.get("purpose") == "deliverable"
+             and e.get("outcome") == CREATED and not e.get("deleted_at")
+             and e.get("source_sha256") == source_sha256 and e.get("realm_host") == realm_host
+             and isinstance(e.get("id"), int)]
+    return sorted(found, key=lambda e: e["id"])
+
+
+def earlier_create(ledger: Dict[str, Any], source_sha256: str, realm_host: str
+                   ) -> Optional[Dict[str, Any]]:
+    """The newest completed create of this document in this realm, or `None`."""
+    found = _live_creates(ledger, source_sha256, realm_host)
+    return found[-1] if found else None
+
+
+def superseded_by(ledger: Dict[str, Any], entry: Dict[str, Any]) -> Optional[int]:
+    """The id of a newer create of the same document in the same realm, if there is one.
+
+    A second create made on purpose (`--again`) leaves two applications. The newer one
+    is the deliverable; the older one is listed by `cleanup` as superseded, so that
+    neither is invisible.
+    """
+    if (entry.get("purpose") != "deliverable" or entry.get("outcome") != CREATED
+            or not entry.get("source_sha256") or not isinstance(entry.get("id"), int)):
+        return None
+    newer = [e["id"] for e in _live_creates(ledger, entry["source_sha256"],
+                                            entry.get("realm_host", ""))
+             if e["id"] > entry["id"]]
+    return max(newer) if newer else None
 
 
 def to_delete(ledger: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """What may still exist and is not the deliverable, newest first.
+    """What may still exist and is not a finished deliverable, newest first.
 
     Create calls only (a PUT makes nothing to delete): `CREATED`, `TIMEOUT`,
     `ERROR`, `PENDING`, and a `REJECTED` entry that carries a solution id or app
-    ids.
+    ids. A `deliverable` is left out only once its create completed (`CREATED`),
+    unless a newer create of the same document in the same realm exists (made with
+    `--again`): the older one is then listed as superseded.
     """
     def may_exist(entry: Dict[str, Any]) -> bool:
         outcome = entry.get("outcome")
@@ -329,7 +359,9 @@ def to_delete(ledger: Dict[str, Any]) -> List[Dict[str, Any]]:
                if entry.get("call") == PUT_CALL and entry.get("outcome") == UPDATED
                and entry.get("solution_id")}
     pending = [entry for entry in ledger["entries"]
-               if entry.get("purpose") != "deliverable"
+               if not (entry.get("purpose") == "deliverable"
+                       and entry.get("outcome") == CREATED
+                       and superseded_by(ledger, entry) is None)
                and entry.get("call", POST_CALL) == POST_CALL
                and not (entry.get("solution_id") and entry.get("solution_id") in updated)
                and may_exist(entry) and not entry.get("deleted_at")]
@@ -362,21 +394,6 @@ def mark_deleted(path: Path, key: str) -> int:
         if marked:
             save(path, ledger)
     return marked
-
-
-def clean_create_for(ledger: Dict[str, Any], source_sha256: str) -> Optional[Dict[str, Any]]:
-    """The newest CREATED entry with zero errors for exactly this source document.
-
-    A relayed entry counts only if the extension's response carried a digest that
-    matched. `qb_update` adds the stricter checks an update needs.
-    """
-    for entry in reversed(ledger["entries"]):
-        if (entry.get("outcome") == CREATED and entry.get("errors", 1) == 0
-                and entry.get("source_sha256") == source_sha256
-                and entry.get("call", POST_CALL) == POST_CALL
-                and (not entry.get("relay") or entry.get("digest_verified"))):
-            return entry
-    return None
 
 
 def _same_name_known_apps(ledger: Dict[str, Any], entry: Dict[str, Any]) -> List[str]:
@@ -424,6 +441,10 @@ def cleanup_lines(ledger: Dict[str, Any]) -> List[str]:
                              + ". Delete only another application with this name.")
         elif entry.get("note"):
             lines.append(f"    {entry['note']}")
+        newer = superseded_by(ledger, entry)
+        if newer is not None:
+            lines.append(f"    SUPERSEDED: this document was created again (#{newer}); this is "
+                         "the earlier copy. Keep the one you want and delete the other.")
         lines.append("")
     if pending:
         lines.append("  After deleting one, record it with "
