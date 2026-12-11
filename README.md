@@ -1,23 +1,28 @@
 # Quickbase QBL App Builder
 
 An open-source Claude Skill that generates Quickbase QBL from a description or
-a requirements document, and validates it by creating it in your own realm.
+a requirements document, checks it with Quickbase's syntax check, and deploys it
+to your own realm after you approve.
 
-Whether a document will build is settled by Quickbase creating it, so the proof
-is a create. This Skill therefore:
+This Skill:
 
 - builds the document and runs offline gates (requirements traceability, design
   review, schema, references, formulas, behaviour, a catalog of known create
   failures);
-- creates it through the Quickbase Solutions API and reads the answer;
-- records every call that may have created an application in a cleanup ledger,
-  with a link to each, so you can delete them;
-- localises a hang or an unnamed failure with a ladder of smaller creates;
-- for an edit, validates on a clearly named copy and updates the deployed
-  application only after you approve, with the deletions listed.
+- sends the document to Quickbase's syntax check
+  (`POST /v1/solutions/syntaxcheck`), which reads it and creates nothing, and
+  reports Quickbase's errors and warnings with line numbers (`PLT-<code>`);
+- deploys it with one create through the Quickbase Solutions API and reads the
+  answer, recording the call in a cleanup ledger with a link to the app;
+- for an edit, checks the document, shows a dry-run preview of every deletion,
+  and updates the deployed application only after you approve.
 
-**It makes real applications in your realm. You delete them afterwards.** There
-is no delete call in this Skill.
+A clean syntax check means Quickbase accepts the document as QBL. It is not a
+guarantee that the create succeeds.
+
+**Deploying makes a real application in your realm, and updating replaces one.**
+The syntax check changes nothing. There is no delete call in this Skill: you
+delete anything you do not want in Quickbase.
 
 ## Install
 
@@ -49,11 +54,20 @@ arguments: macOS reads it from standard input of `security -i`, Linux from
 Ask Claude to build an application. It follows `SKILL.md`. The commands are in
 `scripts/build_qbl.py`:
 
-    template, requirements, check, build, create, probe, fetch-deployed,
+    template, requirements, check, build, create, fetch-deployed,
     update, cleanup, review, selftest
 
-In short: draft requirements, write a spec, pass the offline gates, ask your
-permission, create, and finish with the cleanup list.
+In short: draft requirements, write a spec, pass the offline gates and
+Quickbase's syntax check, ask your permission, create, and finish with the
+cleanup list.
+
+With a stored token, `check` and `build` run the syntax check. With none, the
+check is reported as skipped and the document as unchecked by Quickbase;
+`--no-platform-check` skips it on purpose. `create` and `update` refuse on
+syntax errors, and `update` has no way to skip the check. Without a credential
+store (for example Claude Desktop with an extension), `check`, `build` and
+`create` take `--write-submission FILE` and `--platform-response FILE
+--submission FILE` to relay the call, verified by a digest.
 
 ### Approval to update an existing application
 
@@ -69,15 +83,16 @@ export; it cannot verify that a person approved it.
 
 The cleanup ledger is `qbl-cleanup.json` in the current directory for every
 command (`--ledger` overrides). `python3 scripts/build_qbl.py cleanup` lists
-every test application still to delete, newest first, with links. After you
-delete one in Quickbase, `cleanup --mark-deleted <solutionId>` records it.
+every application that may still exist and is not a finished deliverable (a
+create that timed out or never reported back), newest first, with links. After
+you delete one in Quickbase, `cleanup --mark-deleted <solutionId>` records it.
 
 ## Layout
 
     SKILL.md        Instructions the agent follows
     scripts/        build_qbl.py and the Quickbase client scripts, the QBL
                     library (qblparser/) and bundled PyYAML (vendor/)
-    references/     Spec reference, gate ladder, code pages, requirements and
+    references/     Spec reference, gates, code pages, requirements and
                     behaviour checks
     examples/       A complete example application and a code page
     tests/          Unit tests, which need no network

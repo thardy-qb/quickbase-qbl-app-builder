@@ -1,4 +1,4 @@
-# The gate ladder, and why the order matters
+# The gates, and why the order matters
 
 Each gate sees what the ones before it cannot, so they run in this order and a
 failure at one is fixed before the next is read.
@@ -13,15 +13,18 @@ failure at one is fixed before the next is read.
 | 3 conformance | `check`, `build`, `create` | Every node type is one Quickbase supports in a solution create (`GEN001`, `GEN003`) | Combinations of nodes |
 | 3b behaviour | `check`, `build`, `create` | No step writes nothing, no state is set by nothing, no send repeats (`BHV*`) | Runtime data |
 | 3c create catalog | `check`, `build`, `create` | The document matches none of the shapes a create is known to fail on | New failures |
-| 4 create | `create`, `probe` | Quickbase actually builds the document | Whether the application meets its requirements |
+| 4 syntax check | `check`, `build`, `create`, `update` | Quickbase's own syntax check accepts the document and reports its errors and warnings with line numbers (`PLT-*`); it creates nothing | Whether the create will succeed, or whether the application meets its requirements |
+| 5 deploy | `create`, `update` | Quickbase builds the document (create) or applies it over a deployed solution (update) | Whether the application meets its requirements |
 
-## Gate 4 is the proof, and it is not free
+## Gate 4 is Quickbase's answer, and it changes nothing
 
-A create makes a real application. A document can clear gates 1 to 3c and still
-be refused, or hang with no message. Formula bodies in particular are read by
-nothing until the create. Treat a clean gate 4 as "it builds", never as "it
-works": the requirements review (`requirements-review.md`) and a test against
-real records are what show that.
+Gate 4 runs when a token is stored. With none it is reported as skipped and the
+document is unchecked by Quickbase; `--no-platform-check` skips it on purpose. A
+clean gate 4 means Quickbase accepts the document as QBL. It is not a guarantee
+that the create succeeds: gate 3c still catches the shapes a create is known to
+fail on, and a deploy can come back `REJECTED` or `TIMEOUT`. Treat a clean gate 4
+as "Quickbase reads it", never as "it works": the requirements review
+(`requirements-review.md`) and a test against real records are what show that.
 
 ## Reading the outcomes of a create
 
@@ -31,20 +34,11 @@ real records are what show that.
   grouped by code. Fix the spec and rebuild.
 - `TIMEOUT`: no answer within the timeout. This is an outcome, not an
   exception: the create may still finish on the server later, so look for an
-  application with that exact name. A hang means "this document", not "this
-  kind of node"; run `probe` rather than reading the document for it.
+  application with that exact name before creating again.
 - `ERROR`: no readable answer. An application may exist; check by name.
-- A message that names no resource ("failure in creating one of the resources")
-  is the same case as a timeout: run `probe`.
-
-## Why the probe is a ladder of complete applications
-
-Removing nodes at random from a failing document gives fragments that fail for
-unrelated reasons. A ladder keeps every rung a whole, valid application: a floor
-of tables, fields, relationships, forms and roles, then one family of additions
-per rung in dependency order. The first rung that fails names the family, and
-halving the family's items names the item. Each rung is named
-`QBL probe <stamp> rung <n>: <family>` and is ledgered for cleanup.
+- A message that names no resource ("failure in creating one of the resources"):
+  re-run `check`, read the create-failure catalog (3c), and simplify the part of
+  the spec added most recently.
 
 ## Updating a deployed application
 
@@ -53,6 +47,7 @@ including the data in omitted fields. So:
 
 1. Fetch the export (`fetch-deployed`) and build with `--deployed`, which keeps
    every deployed id and reports each node the document would delete.
-2. Create validation copies (`create --intent edit`) until one is clean.
+2. Run `update <solutionId> <document> --dry-run`. It runs gate 4 on the
+   document, refuses on any error, and prints the deletion preview.
 3. Ask the user, naming the solution id, the realm and the deletions.
-4. Update with `--confirm <solutionId>`.
+4. Update with `--confirm <solutionId>`. Gate 4 runs again just before the PUT.
